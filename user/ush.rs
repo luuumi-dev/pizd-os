@@ -1,4 +1,8 @@
 //! ush — оболочка в Ring 3. Не имеет доступа к ядру напрямую: всё через syscalls.
+//!
+//! Поддерживает текущий каталог: `cd /mnt/docs`, затем `cat note` читает
+//! `/mnt/docs/note`. Символ `..` намеренно не поддерживается — путь не
+//! нормализуется, чтобы поведение оставалось предсказуемым.
 
 #![no_std]
 #![no_main]
@@ -11,17 +15,49 @@ use usys::*;
 const LINE: usize = 128;
 const FILE_BUF: usize = 4096;
 const LIST_BUF: usize = 512;
+const PATH_BUF: usize = 96;
+const CWD_BUF: usize = 64;
 
 fn help() {
     print("commands:\n");
     print("  help            this text\n");
-    print("  ls [path]       list /mnt (or a subdirectory)\n");
-    print("  mkdir <path>    create a directory on /mnt\n  cat <file>      print a file\n");
+    print("  ls [path]       list a directory\n");
+    print("  cd [path]       change directory (default /mnt)\n");
+    print("  pwd             print current directory\n");
+    print("  mkdir <path>    create a directory\n");
+    print("  cat <file>      print a file\n");
     print("  edit <file>     append lines, '.' saves\n");
     print("  run <file> [a]  start a program and wait for it\n");
-    print("  ps              list processes\n  kill <pid>      terminate a process\n  pid             this process id\n");
+    print("  ps              list processes\n");
+    print("  kill <pid>      terminate a process\n");
+    print("  pid             this process id\n");
     print("  exit            leave the shell\n");
-    print("paths: /mnt/<name> lives on the disk, other names in RamFS\n");
+    print("paths: /mnt/<name> is the disk, other names are RamFS\n");
+}
+
+/// Собирает полный путь: абсолютный берётся как есть, относительный — от cwd.
+fn join<'a>(cwd: &str, path: &str, buf: &'a mut [u8; PATH_BUF]) -> Option<&'a str> {
+    if path.is_empty() {
+        return None;
+    }
+    let n = if path.starts_with('/') {
+        if path.len() > buf.len() {
+            return None;
+        }
+        buf[..path.len()].copy_from_slice(path.as_bytes());
+        path.len()
+    } else {
+        if cwd.len() + 1 + path.len() > buf.len() {
+            return None;
+        }
+        buf[..cwd.len()].copy_from_slice(cwd.as_bytes());
+        let mut n = cwd.len();
+        buf[n] = b'/';
+        n += 1;
+        buf[n..n + path.len()].copy_from_slice(path.as_bytes());
+        n + path.len()
+    };
+    core::str::from_utf8(&buf[..n]).ok()
 }
 
 fn cmd_edit(path: &str) {
@@ -75,7 +111,11 @@ fn cmd_edit(path: &str) {
 #[no_mangle]
 pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
     print("ush: ring 3 shell, type 'help'\n");
+    let mut cwd = [0u8; CWD_BUF];
+    cwd[..4].copy_from_slice(b"/mnt");
+    let mut cwd_len = 4usize;
     let mut line = [0u8; LINE];
+
     loop {
         print("ush$ ");
         let n = read_line(&mut line);
@@ -98,6 +138,8 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
             Some((w, r)) => (w, r.trim()),
             None => (cmd, ""),
         };
+        let cwd_str = core::str::from_utf8(&cwd[..cwd_len]).unwrap_or("/mnt");
+
         match word {
             "help" => help(),
             "exit" => {
@@ -109,10 +151,48 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                 print_i64(getpid() as i64);
                 print("\n");
             }
-            "ls" => {
-                let path = if rest.is_empty() { "/mnt" } else { rest };
+            "pwd" => {
+                print(cwd_str);
+                print("\n");
+            }
+            "ps" => {
                 let mut buf = [0u8; LIST_BUF];
-                let r = list(path, &mut buf);
+                let r = ps(&mut buf);
+                if r < 0 {
+                    print_errno("ps", r);
+                } else {
+                    write(1, &buf[..r as usize]);
+                }
+            }
+            "cd" => {
+                let target = if rest.is_empty() { "/mnt" } else { rest };
+                let mut pbuf = [0u8; PATH_BUF];
+                let Some(full) = join(cwd_str, target, &mut pbuf) else {
+                    print("cd: bad path\n");
+                    continue;
+                };
+                let mut probe = [0u8; 8];
+                let r = list(full, &mut probe);
+                if r < 0 {
+                    print_errno("cd", r);
+                    continue;
+                }
+                if full.len() > CWD_BUF {
+                    print("cd: path too long\n");
+                    continue;
+                }
+                cwd[..full.len()].copy_from_slice(full.as_bytes());
+                cwd_len = full.len();
+            }
+            "ls" => {
+                let mut pbuf = [0u8; PATH_BUF];
+                let target = if rest.is_empty() { cwd_str } else { rest };
+                let Some(full) = join(cwd_str, target, &mut pbuf) else {
+                    print("ls: bad path\n");
+                    continue;
+                };
+                let mut buf = [0u8; LIST_BUF];
+                let r = list(full, &mut buf);
                 if r < 0 {
                     print_errno("ls", r);
                 } else if r == 0 {
@@ -122,26 +202,18 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                 }
             }
             "mkdir" => {
-                if rest.is_empty() {
-                    print("usage: mkdir /mnt/<dir>\n");
+                let mut pbuf = [0u8; PATH_BUF];
+                let Some(full) = join(cwd_str, rest, &mut pbuf) else {
+                    print("mkdir: bad path\n");
                     continue;
-                }
-                let r = mkdir(rest);
+                };
+                let r = mkdir(full);
                 if r < 0 {
-                    print_errno(rest, r);
+                    print_errno(full, r);
                 } else {
                     print("created ");
-                    print(rest);
+                    print(full);
                     print("\n");
-                }
-            }
-            "ps" => {
-                let mut buf = [0u8; 512];
-                let r = ps(&mut buf);
-                if r < 0 {
-                    print_errno("ps", r);
-                } else {
-                    write(1, &buf[..r as usize]);
                 }
             }
             "kill" => {
@@ -166,35 +238,46 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                 }
             }
             "cat" => {
-                if rest.is_empty() {
-                    print("usage: cat <file>\n");
+                let mut pbuf = [0u8; PATH_BUF];
+                let Some(full) = join(cwd_str, rest, &mut pbuf) else {
+                    print("cat: bad path\n");
                     continue;
-                }
+                };
                 let mut buf = [0u8; FILE_BUF];
-                let r = fread(rest, &mut buf);
+                let r = fread(full, &mut buf);
                 if r < 0 {
-                    print_errno(rest, r);
+                    print_errno(full, r);
                 } else {
                     write(1, &buf[..r as usize]);
                 }
             }
             "edit" => {
-                if rest.is_empty() {
-                    print("usage: edit <file>\n");
+                let mut pbuf = [0u8; PATH_BUF];
+                let Some(full) = join(cwd_str, rest, &mut pbuf) else {
+                    print("edit: bad path\n");
                     continue;
-                }
-                cmd_edit(rest);
+                };
+                cmd_edit(full);
             }
             "run" => {
                 if rest.is_empty() {
                     print("usage: run <file> [args]\n");
                     continue;
                 }
-                let path = rest.split_whitespace().next().unwrap_or("");
-                let args = rest[path.len()..].trim();
-                let pid = spawn(path, args);
+                let mut pbuf = [0u8; PATH_BUF];
+                let prog = rest.split_whitespace().next().unwrap_or("");
+                let args = rest[prog.len()..].trim();
+                let Some(full) = join(cwd_str, prog, &mut pbuf) else {
+                    print("run: bad path\n");
+                    continue;
+                };
+                let mut pid = spawn(full, args);
+                if pid == -2 && !prog.starts_with('/') {
+                    // Системные программы лежат в RamFS и адресуются без /mnt.
+                    pid = spawn(prog, args);
+                }
                 if pid < 0 {
-                    print_errno(path, pid);
+                    print_errno(full, pid);
                     continue;
                 }
                 let code = waitpid(pid as u64);

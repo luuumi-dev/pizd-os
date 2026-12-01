@@ -41,8 +41,10 @@ pub fn spawn_program(argv: &[&str]) -> Result<u32, &'static str> {
     kmalloc::kfree(buf);
 
     let img = loaded.map_err(|_| "ELF load failed")?;
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let label = base.strip_suffix(".elf").unwrap_or(base);
     match sched::spawn_user(
-        "exec",
+        label,
         img.pml4_phys,
         img.entry_rip,
         img.user_rsp,

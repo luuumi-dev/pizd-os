@@ -4,6 +4,7 @@ use crate::kernel::sync::{without_interrupts, IrqSpinLock};
 use crate::mm::{kmalloc::{kfree, kmalloc}, vmm};
 
 const MAX_TASKS: usize = 8;
+const NAME_MAX: usize = 16;
 const STACK_SIZE: usize = 16384;
 
 #[derive(Copy, Clone, PartialEq)]
@@ -17,7 +18,8 @@ pub enum TaskState {
 #[derive(Copy, Clone)]
 pub struct TaskStruct {
     pub pid: u32,
-    pub name: &'static str,
+    pub name: [u8; NAME_MAX],
+    pub name_len: usize,
     pub state: TaskState,
     pub rsp: u64,
     pub cr3: u64,
@@ -34,7 +36,8 @@ impl TaskStruct {
     const fn empty() -> Self {
         Self {
             pid: 0,
-            name: "",
+            name: [0; NAME_MAX],
+            name_len: 0,
             state: TaskState::Unused,
             rsp: 0,
             cr3: 0,
@@ -103,6 +106,19 @@ impl SchedState {
 
 static SCHED: IrqSpinLock<SchedState> = IrqSpinLock::new(SchedState::new());
 
+/// Копирует имя задачи в фиксированный буфер: TaskStruct должен быть Copy и
+/// не зависеть от времени жизни строки.
+fn name_of(s: &str) -> ([u8; NAME_MAX], usize) {
+    let mut buf = [0u8; NAME_MAX];
+    let n = s.len().min(NAME_MAX);
+    buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+    (buf, n)
+}
+
+fn task_name(t: &TaskStruct) -> &str {
+    core::str::from_utf8(&t.name[..t.name_len]).unwrap_or("?")
+}
+
 /// Поколение запросов Ctrl+C. Счётчик, а не флаг: запрос адресован программе
 /// на переднем плане, и его должен увидеть ровно один ожидающий — тот, чья
 /// программа сейчас foreground. Иначе init, ждущий ush, перехватывал бы
@@ -156,7 +172,8 @@ pub fn init() {
     let mut s = SCHED.lock();
     s.tasks[0] = TaskStruct {
         pid: 0,
-        name: "swapper/0",
+        name: name_of("swapper/0").0,
+        name_len: name_of("swapper/0").1,
         state: TaskState::Running,
         rsp: 0,
         cr3: kcr3,
@@ -216,7 +233,7 @@ pub fn reap_dead() {
     }
 }
 
-pub fn spawn(name: &'static str, entry: fn() -> !) -> Option<u32> {
+pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
     let stack_base = kmalloc(STACK_SIZE);
     if stack_base.is_null() {
         return None;
@@ -253,7 +270,8 @@ pub fn spawn(name: &'static str, entry: fn() -> !) -> Option<u32> {
             s.next_pid += 1;
             s.tasks[i] = TaskStruct {
                 pid,
-                name,
+                name: name_of(name).0,
+                name_len: name_of(name).1,
                 state: TaskState::Ready,
                 rsp: sp,
                 cr3: kcr3,
@@ -280,7 +298,7 @@ pub fn spawn(name: &'static str, entry: fn() -> !) -> Option<u32> {
 }
 
 pub fn spawn_user(
-    name: &'static str,
+    name: &str,
     pml4_phys: u64,
     entry_rip: u64,
     user_rsp: u64,
@@ -322,7 +340,8 @@ pub fn spawn_user(
             s.next_pid += 1;
             s.tasks[i] = TaskStruct {
                 pid,
-                name,
+                name: name_of(name).0,
+                name_len: name_of(name).1,
                 state: TaskState::Ready,
                 rsp: sp,
                 cr3: pml4_phys,
@@ -609,7 +628,7 @@ pub fn ps_lines(out: &mut [u8]) -> usize {
             TaskState::Dead => "Z",
             TaskState::Unused => "?",
         };
-        let _ = writeln!(w, "  {:>3}  {:<6}  {:>5}  [{}]", t.pid, st, t.ticks, t.name);
+        let _ = writeln!(w, "  {:>3}  {:<6}  {:>5}  [{}]", t.pid, st, t.ticks, task_name(t));
     }
     w.len
 }
@@ -627,7 +646,7 @@ pub fn ps_dump() {
                 TaskState::Dead => "Z/Dead ",
                 TaskState::Unused => "",
             };
-            crate::printk!("  {:>3}  {}  {:>5}  [{}]\n", t.pid, st, t.ticks, t.name);
+            crate::printk!("  {:>3}  {}  {:>5}  [{}]\n", t.pid, st, t.ticks, task_name(t));
         }
     }
 }
