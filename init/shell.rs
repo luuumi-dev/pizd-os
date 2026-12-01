@@ -253,6 +253,63 @@ fn cmd_ls(arg: &str) {
     }
 }
 
+fn cmd_bench() {
+    use crate::arch::x86_64::io::{hlt, rdtsc};
+    use crate::arch::x86_64::pit;
+    const SIZE: usize = 64 * 1024;
+
+    // Калибровка TSC по PIT: 5 тиков по 10 мс.
+    let j0 = pit::jiffies();
+    let c0 = unsafe { rdtsc() };
+    while pit::jiffies() - j0 < 5 {
+        unsafe { hlt(); }
+    }
+    let elapsed_ticks = (pit::jiffies() - j0) as u64;
+    let cycles_per_ms = (unsafe { rdtsc() } - c0) / (elapsed_ticks * 10).max(1);
+    if cycles_per_ms == 0 {
+        crate::printk!("bench: cannot calibrate timer\n");
+        return;
+    }
+
+    let buf = kmalloc::kmalloc(SIZE);
+    if buf.is_null() {
+        crate::printk!("bench: out of heap\n");
+        return;
+    }
+    let data = unsafe { core::slice::from_raw_parts_mut(buf, SIZE) };
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = (i & 0xFF) as u8;
+    }
+
+    let w0 = unsafe { rdtsc() };
+    let wrote = crate::fs::path::write("/mnt/bench.bin", data, FileKind::Binary);
+    let w1 = unsafe { rdtsc() };
+    let read = crate::fs::path::read("/mnt/bench.bin", data);
+    let r1 = unsafe { rdtsc() };
+
+    // cycles_per_ms — тактов в миллисекунде, поэтому cycles / cycles_per_ms = мс.
+    let micros = |cycles: u64| (cycles as u128 * 1000 / cycles_per_ms as u128).max(1);
+    let mbs = |cycles: u64| {
+        (SIZE as u128 * 1_000_000 / (1_048_576u128 * micros(cycles))) as u64
+    };
+
+    match (wrote, read) {
+        (Ok(()), Ok((n, _))) => {
+            crate::printk!(
+                "bench: {} KiB -> write {} us ({} MB/s), read {} us ({} MB/s), {} B\n",
+                SIZE / 1024,
+                micros(w1 - w0),
+                mbs(w1 - w0),
+                micros(r1 - w1),
+                mbs(r1 - w1),
+                n
+            );
+        }
+        _ => crate::printk!("bench: failed (is /mnt mounted?)\n"),
+    }
+    kmalloc::kfree(buf);
+}
+
 fn cmd_chmod(args: &str) {
     let mut it = args.split_whitespace();
     let (Some(mode), Some(path)) = (it.next(), it.next()) else {
@@ -425,7 +482,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -435,6 +492,8 @@ fn exec_cmd(line: &str) {
         cmd_block(args, true);
     } else if let Some(name) = cmd.strip_prefix("run ") {
         cmd_run(name.trim());
+    } else if cmd == "bench" {
+        cmd_bench();
     } else if let Some(args) = cmd.strip_prefix("chmod ") {
         cmd_chmod(args.trim());
     } else if let Some(path) = cmd.strip_prefix("mkdir ") {

@@ -348,9 +348,11 @@ pub fn read(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str>
         Target::Console => {
             // Блокирующее чтение: обработчик int 0x80 работает с IF=0.
             let mut line = [0u8; crate::drivers::tty::LINE_MAX];
+            crate::kernel::sched::set_console_wait(true);
             unsafe { crate::arch::x86_64::io::sti(); }
             let res = crate::drivers::tty::read_line("", &mut line);
             unsafe { crate::arch::x86_64::io::cli(); }
+            crate::kernel::sched::set_console_wait(false);
             match res {
                 Some(text) => {
                     let n = text.len().min(out.len());

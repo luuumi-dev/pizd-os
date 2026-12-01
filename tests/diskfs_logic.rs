@@ -38,6 +38,12 @@ mod drivers {
         pub fn write_sector(_: u64, _: &[u8; 512]) -> Result<(), &'static str> {
             Err("no device")
         }
+        pub fn read_block(_: u64, _: &mut [u8; 4096]) -> Result<(), &'static str> {
+            Err("no device")
+        }
+        pub fn write_block(_: u64, _: &[u8; 4096]) -> Result<(), &'static str> {
+            Err("no device")
+        }
         pub fn flush() -> Result<(), &'static str> {
             Err("no device")
         }

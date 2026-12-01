@@ -35,6 +35,8 @@ pub struct TaskStruct {
     pub gid: u16,
     /// PID родителя: 0 — процесс создан ядром.
     pub parent: u32,
+    /// Задача заблокирована на чтении консоли (оболочка в приглашении).
+    pub console_wait: bool,
 }
 
 unsafe impl Send for TaskStruct {}
@@ -55,6 +57,7 @@ impl TaskStruct {
             uid: 0,
             gid: 0,
             parent: 0,
+            console_wait: false,
         }
     }
 }
@@ -212,6 +215,7 @@ pub fn init() {
         uid: 0,
         gid: 0,
         parent: 0,
+        console_wait: false,
     };
     s.current = 0;
     s.enabled = true;
@@ -322,6 +326,7 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
                 uid: 0,
                 gid: 0,
                 parent,
+                console_wait: false,
             };
             Some(pid)
         } else {
@@ -400,6 +405,7 @@ pub fn spawn_user(
                 uid: 0,
                 gid: 0,
                 parent,
+                console_wait: false,
             };
             Some(pid)
         } else {
@@ -479,6 +485,7 @@ pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
                 uid,
                 gid,
                 parent,
+                console_wait: false,
             };
             Some(pid)
         } else {
@@ -498,6 +505,26 @@ pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
             kfree(stack_base);
             None
         }
+    }
+}
+
+/// Отмечает, что текущая задача ждёт ввод с консоли. Пока это так, Ctrl+C
+/// должен отменять строку, а не убивать процесс.
+pub fn set_console_wait(waiting: bool) {
+    let mut s = SCHED.lock();
+    let cur = s.current;
+    s.tasks[cur].console_wait = waiting;
+}
+
+/// Читает ли программа на переднем плане консоль.
+fn foreground_reads_console() -> bool {
+    let s = SCHED.lock();
+    match s.fg_top() {
+        Some(pid) => s
+            .tasks
+            .iter()
+            .any(|t| t.pid == pid && t.console_wait),
+        None => false,
     }
 }
 
@@ -754,7 +781,8 @@ pub fn on_timer_tick() {
             let s = SCHED.lock();
             s.fg_top().is_some()
         };
-        if b == 0x03 && foreground {
+        // Ctrl+C прерывает программу, но не оболочку, которая ждёт ввод.
+        if b == 0x03 && foreground && !foreground_reads_console() {
             request_interrupt();
         } else {
             // Нет программы на переднем плане — Ctrl+C отменяет строку ввода.

@@ -56,6 +56,16 @@ pub unsafe fn invlpg(virt: u64) {
     asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
 }
 
+/// Счётчик тактов процессора: единственный достаточно точный таймер для
+/// микробенчмарков, потому что PIT даёт всего 100 Гц.
+#[inline(always)]
+pub unsafe fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
+    ((hi as u64) << 32) | lo as u64
+}
+
 #[inline(always)]
 pub unsafe fn rdmsr(msr: u32) -> u64 {
     let lo: u32;

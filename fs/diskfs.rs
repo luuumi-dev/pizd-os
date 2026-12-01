@@ -182,49 +182,27 @@ impl DiskFsState {
     }
 
     fn read_block(&mut self, block: u64) -> Result<(), &'static str> {
-        let mut sector = [0u8; SECTOR_SIZE];
-        for i in 0..SECTORS_PER_BLOCK {
-            virtio_blk::read_sector(block * SECTORS_PER_BLOCK + i, &mut sector)?;
-            self.blk[(i as usize) * SECTOR_SIZE..][..SECTOR_SIZE].copy_from_slice(&sector);
-        }
-        Ok(())
+        virtio_blk::read_block(block * SECTORS_PER_BLOCK, &mut self.blk)
     }
 
     fn write_block(&mut self, block: u64) -> Result<(), &'static str> {
-        let mut sector = [0u8; SECTOR_SIZE];
-        for i in 0..SECTORS_PER_BLOCK {
-            sector.copy_from_slice(&self.blk[(i as usize) * SECTOR_SIZE..][..SECTOR_SIZE]);
-            virtio_blk::write_sector(block * SECTORS_PER_BLOCK + i, &sector)?;
-        }
-        Ok(())
+        virtio_blk::write_block(block * SECTORS_PER_BLOCK, &self.blk)
     }
 
     fn load_table(&mut self) -> Result<(), &'static str> {
-        let mut sector = [0u8; SECTOR_SIZE];
         for block in 0..TABLE_BLOCKS {
-            for i in 0..SECTORS_PER_BLOCK {
-                virtio_blk::read_sector(
-                    (TABLE_BLOCK + block) * SECTORS_PER_BLOCK + i,
-                    &mut sector,
-                )?;
-                let base = block as usize * BLOCK_SIZE + (i as usize) * SECTOR_SIZE;
-                self.table[base..base + SECTOR_SIZE].copy_from_slice(&sector);
-            }
+            self.read_block(TABLE_BLOCK + block)?;
+            let base = block as usize * BLOCK_SIZE;
+            self.table[base..base + BLOCK_SIZE].copy_from_slice(&self.blk);
         }
         Ok(())
     }
 
     fn store_table(&mut self) -> Result<(), &'static str> {
-        let mut sector = [0u8; SECTOR_SIZE];
         for block in 0..TABLE_BLOCKS {
-            for i in 0..SECTORS_PER_BLOCK {
-                let base = block as usize * BLOCK_SIZE + (i as usize) * SECTOR_SIZE;
-                sector.copy_from_slice(&self.table[base..base + SECTOR_SIZE]);
-                virtio_blk::write_sector(
-                    (TABLE_BLOCK + block) * SECTORS_PER_BLOCK + i,
-                    &sector,
-                )?;
-            }
+            let base = block as usize * BLOCK_SIZE;
+            self.blk.copy_from_slice(&self.table[base..base + BLOCK_SIZE]);
+            self.write_block(TABLE_BLOCK + block)?;
         }
         Ok(())
     }

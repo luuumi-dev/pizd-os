@@ -166,7 +166,18 @@ pub fn init() -> bool {
             );
             return false;
         };
+        let Some(data_page) = pmm::alloc_frame() else {
+            for page in 0..total_pages {
+                pmm::free_frame(q_phys + (page * 4096) as u64);
+            }
+            outb(
+                io_base + REG_STATUS,
+                STATUS_ACK | STATUS_DRIVER | STATUS_FAILED,
+            );
+            return false;
+        };
         let Some(dma_page) = pmm::alloc_frame() else {
+            pmm::free_frame(data_page);
             for page in 0..total_pages {
                 pmm::free_frame(q_phys + (page * 4096) as u64);
             }
@@ -179,6 +190,7 @@ pub fn init() -> bool {
         // shortcut: PMM frames are identity-mapped below 128 MiB; use DMA mappings when this changes.
         core::ptr::write_bytes(q_phys as *mut u8, 0, total_pages * 4096);
         core::ptr::write_bytes(dma_page as *mut u8, 0, 4096);
+        core::ptr::write_bytes(data_page as *mut u8, 0, 4096);
         // Poll completions; suppress device interrupts rather than leaving an unhandled IRQ asserted.
         ((q_phys + 16 * q_size as u64) as *mut u16).write_volatile(1);
         fence(Ordering::SeqCst);
@@ -203,8 +215,10 @@ pub fn init() -> bool {
         blk.q_phys = q_phys;
         blk.used_off = used_off;
         blk.req_phys = dma_page;
-        blk.data_phys = dma_page + 64;
-        blk.status_phys = dma_page + 64 + 512;
+        // Отдельная страница под полезную нагрузку: один запрос может нести
+        // целый блок файловой системы вместо одного сектора.
+        blk.data_phys = data_page;
+        blk.status_phys = dma_page + 64;
         blk.last_used_idx = 0;
         blk.capacity_sectors = capacity_sectors;
         blk.read_only = features & FEATURE_RO != 0;
@@ -221,7 +235,11 @@ pub fn is_ready() -> bool {
     BLK.lock().initialized
 }
 
-fn request(sector: u64, buf: &mut [u8; 512], req_type: u32) -> Result<(), &'static str> {
+fn request(sector: u64, buf: &mut [u8], req_type: u32) -> Result<(), &'static str> {
+    let len = buf.len();
+    if req_type != VIRTIO_BLK_T_FLUSH && (len == 0 || len > 4096 || len % 512 != 0) {
+        return Err("invalid transfer size");
+    }
     let mut blk = BLK.lock();
     if !blk.initialized {
         return Err("virtio-blk not initialized");
@@ -246,7 +264,7 @@ fn request(sector: u64, buf: &mut [u8; 512], req_type: u32) -> Result<(), &'stat
         });
 
         if write {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), blk.data_phys as *mut u8, 512);
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), blk.data_phys as *mut u8, len);
         }
         (blk.status_phys as *mut u8).write_volatile(0xFF);
 
@@ -261,7 +279,7 @@ fn request(sector: u64, buf: &mut [u8; 512], req_type: u32) -> Result<(), &'stat
         // Desc 1: 512B sector data
         descs.add(1).write_volatile(VirtqDesc {
             addr: blk.data_phys,
-            len: 512,
+            len: len as u32,
             flags: VIRTQ_DESC_F_NEXT | if write { 0 } else { VIRTQ_DESC_F_WRITE },
             next: 2,
         });
@@ -320,7 +338,7 @@ fn request(sector: u64, buf: &mut [u8; 512], req_type: u32) -> Result<(), &'stat
             return Err("virtio-blk I/O error");
         }
         if !write && !flush {
-            core::ptr::copy_nonoverlapping(blk.data_phys as *const u8, buf.as_mut_ptr(), 512);
+            core::ptr::copy_nonoverlapping(blk.data_phys as *const u8, buf.as_mut_ptr(), len);
         }
     }
     Ok(())
@@ -335,9 +353,20 @@ pub fn write_sector(sector: u64, buf: &[u8; 512]) -> Result<(), &'static str> {
     request(sector, &mut tmp, VIRTIO_BLK_T_OUT)
 }
 
+/// Читает целый блок файловой системы одним запросом (8 секторов).
+pub fn read_block(sector: u64, buf: &mut [u8; 4096]) -> Result<(), &'static str> {
+    request(sector, buf, VIRTIO_BLK_T_IN)
+}
+
+pub fn write_block(sector: u64, buf: &[u8; 4096]) -> Result<(), &'static str> {
+    let mut tmp = *buf;
+    request(sector, &mut tmp, VIRTIO_BLK_T_OUT)
+}
+
 /// Complete writes to stable storage when the device advertises VIRTIO_BLK_F_FLUSH.
 pub fn flush() -> Result<(), &'static str> {
-    request(0, &mut [0; 512], VIRTIO_BLK_T_FLUSH)
+    let mut unused = [0u8; 512];
+    request(0, &mut unused, VIRTIO_BLK_T_FLUSH)
 }
 
 #[cfg(test)]
