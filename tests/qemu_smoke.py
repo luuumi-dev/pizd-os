@@ -53,6 +53,10 @@ class VM:
         self.process.stdin.flush()
         return self.until(PROMPT)
 
+    def send(self, text):
+        self.process.stdin.write(text.encode())
+        self.process.stdin.flush()
+
     def write_file(self, path, lines):
         """Drive the interactive 'write' editor: header prompt, body lines, '.' to save."""
         self.process.stdin.write(f'write {path}\n'.encode())
@@ -153,6 +157,19 @@ def filesystem_test():
             assert b'note' in out and b'hello.elf' in out, out
             out = vm.command('run /mnt/hello.elf')
             assert b'hello from Rust Ring 3!' in out and b'exited (code=0)' in out, out
+            # Ring 3 editor writes through SYS_FWRITE; ucat reads through SYS_FREAD.
+            vm.send('run uedit.elf\n')
+            vm.until(b'edit file: ')
+            vm.send('/mnt/u.txt\n')
+            vm.until(b'> ')
+            vm.send('alpha\nbeta\n.\n')
+            out = vm.until(PROMPT)
+            assert b'saved 11 bytes to /mnt/u.txt' in out, out
+            vm.send('run ucat.elf\n')
+            vm.until(b'file: ')
+            vm.send('/mnt/u.txt\n')
+            out = vm.until(PROMPT)
+            assert b'alpha' in out and b'beta' in out, out
             # Destructive format must refuse while files exist.
             assert b'rerun' in vm.command('mkfs')
             assert b'hello.elf' in vm.command('ls /mnt')
@@ -167,6 +184,11 @@ def filesystem_test():
             assert b'hello from disk' in vm.command('cat /mnt/note')
             out = vm.command('run /mnt/hello.elf')
             assert b'hello from Rust Ring 3!' in out, out
+            vm.send('run ucat.elf\n')
+            vm.until(b'file: ')
+            vm.send('/mnt/u.txt\n')
+            out = vm.until(PROMPT)
+            assert b'alpha' in out and b'beta' in out, out
             assert b'removed /mnt/note' in vm.command('rm /mnt/note')
             assert b'not found' in vm.command('cat /mnt/note')
             assert b'not found' in vm.command('cat /mnt/absent')
@@ -183,7 +205,7 @@ def filesystem_test():
             assert b'hello.elf' in vm.command('ls /mnt')
         finally:
             vm.close()
-        print('PASS: RUSTFS mkfs, write, cat, install, run-from-disk, mkfs guard, rm, persistence across 3 boots')
+        print('PASS: RUSTFS mkfs, write, cat, install, run-from-disk, ring3 uedit/ucat via syscalls, mkfs guard, rm, persistence across 3 boots')
 
 
 if __name__ == '__main__':

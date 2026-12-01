@@ -28,6 +28,7 @@ pub mod drivers {
 
 pub mod fs {
     pub mod diskfs;
+    pub mod path;
     pub mod ramfs;
     pub mod vfs;
 }

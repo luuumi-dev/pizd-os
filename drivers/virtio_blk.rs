@@ -288,7 +288,9 @@ fn request(sector: u64, buf: &mut [u8; 512], req_type: u32) -> Result<(), &'stat
         while used_base.add(1).read_volatile() == blk.last_used_idx {
             core::hint::spin_loop();
             spins += 1;
-            if spins > 50_000_000 {
+            // IF=0 на время ожидания, поэтому ограничиваем цикл: зависшее
+            // устройство не должно блокировать систему на секунды.
+            if spins > 5_000_000 {
                 // Never reuse descriptors while a timed-out device may still DMA into them.
                 blk.initialized = false;
                 outb(

@@ -168,6 +168,7 @@ pub fn seed() {
         b"Temporary Stage-1/2 RamFS.\nCommands: ls, cat <f>, write <f>, rm <f>, run <elf>, ring3test, ps, free, sysinfo, reboot.\n",
         FileKind::Text,
     );
-    let hello_elf = include_bytes!("../build/hello.elf");
-    write_file("hello.elf", hello_elf, FileKind::Binary);
+    write_file("hello.elf", include_bytes!("../build/hello.elf"), FileKind::Binary);
+    write_file("ucat.elf", include_bytes!("../build/ucat.elf"), FileKind::Binary);
+    write_file("uedit.elf", include_bytes!("../build/uedit.elf"), FileKind::Binary);
 }

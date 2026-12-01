@@ -316,15 +316,20 @@ pub fn ticks_of(pid: u32) -> Option<u64> {
 
 pub fn exit_current() -> ! {
     without_interrupts(|| {
-        {
-            let mut s = SCHED.lock();
-            let cur = s.current;
-            s.tasks[cur].state = TaskState::Dead;
-        }
-        schedule();
+        let mut s = SCHED.lock();
+        let cur = s.current;
+        s.tasks[cur].state = TaskState::Dead;
     });
+    // schedule() возвращает управление, если готовых задач нет. Завершающаяся
+    // задача не должна уснуть с IF=0 навсегда, поэтому ждём прерывания с
+    // включёнными прерываниями и пробуем снова.
     loop {
-        unsafe { io::hlt(); }
+        schedule();
+        unsafe {
+            io::sti();
+            io::hlt();
+            io::cli();
+        }
     }
 }
 

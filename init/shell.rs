@@ -1,18 +1,11 @@
 use crate::arch::x86_64::{io::reboot_8042, pit};
 use crate::drivers::{tty, vga};
 use crate::fs::diskfs;
+use crate::fs::path::{disk_name, read as fs_read, write as fs_write};
 use crate::fs::ramfs::{self, FileKind};
 
-/// Путь `/mnt/<name>` адресует файл на постоянном диске, всё остальное — RamFS.
-fn disk_name(path: &str) -> Option<&str> {
-    path.strip_prefix("/mnt/").filter(|n| !n.is_empty() && !n.contains('/'))
-}
-
 fn read_path(path: &str, buf: &mut [u8]) -> Result<(usize, FileKind), &'static str> {
-    match disk_name(path) {
-        Some(name) => diskfs::read_file(name, buf),
-        None => ramfs::read_into(path, buf).ok_or("not found"),
-    }
+    fs_read(path, buf)
 }
 
 fn print_fs_error(prefix: &str, path: &str, e: &str) {
@@ -48,40 +41,67 @@ fn cmd_write(name: &str) {
         doc[total] = b'\n';
         total += 1;
     }
-    let saved = match disk_name(name) {
-        Some(n) => diskfs::write_file(n, FileKind::Text, &doc[..total]),
-        None => {
-            if ramfs::write_file(name, &doc[..total], FileKind::Text) {
-                Ok(())
-            } else {
-                Err("ramfs write failed")
-            }
-        }
-    };
+    let saved = fs_write(name, &doc[..total], FileKind::Text);
     match saved {
         Ok(()) => crate::printk!("saved {} ({} bytes)\n", name, total),
         Err(e) => print_fs_error("write", name, e),
     }
 }
 
+/// Создаёт адресное пространство с одной страницей кода и одной страницей стека.
+/// Возвращает (pml4, точка входа, начальный RSP).
+fn make_user_image(prog: &[u8]) -> Option<(u64, u64, u64)> {
+    use crate::mm::{pmm, vmm};
+    const CODE_VA: u64 = 0x4000_0000;
+    const STACK_VA: u64 = 0x4000_2000;
+
+    if prog.len() > 4096 {
+        return None;
+    }
+    let pml4 = vmm::create_user_pml4()?;
+    let Some(code) = pmm::alloc_frame() else {
+        vmm::destroy_user_pml4(pml4);
+        return None;
+    };
+    let Some(stack) = pmm::alloc_frame() else {
+        pmm::free_frame(code);
+        vmm::destroy_user_pml4(pml4);
+        return None;
+    };
+    if vmm::map_page_in(pml4, CODE_VA, code, vmm::PAGE_USER | vmm::PAGE_WRITABLE).is_err() {
+        pmm::free_frame(code);
+        pmm::free_frame(stack);
+        vmm::destroy_user_pml4(pml4);
+        return None;
+    }
+    if vmm::map_page_in(
+        pml4,
+        STACK_VA,
+        stack,
+        vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE,
+    )
+    .is_err()
+    {
+        // code уже отображён: его освободит destroy_user_pml4.
+        pmm::free_frame(stack);
+        vmm::destroy_user_pml4(pml4);
+        return None;
+    }
+    unsafe {
+        core::ptr::write_bytes(code as *mut u8, 0, 4096);
+        core::ptr::copy_nonoverlapping(prog.as_ptr(), code as *mut u8, prog.len());
+    }
+    // RSP указывает на последний адресуемый байт стека, а не за его границу.
+    Some((pml4, CODE_VA, STACK_VA + 4096 - 8))
+}
+
 fn cmd_ring3test() {
     use crate::arch::x86_64::io::hlt;
     use crate::mm::{pmm, vmm};
 
-    const CODE_VA: u64 = 0x4000_0000;
-    const STACK_VA: u64 = 0x4000_2000;
-
     // 1) Process A: valid SYS_WRITE + invalid SYS_WRITE(0x100000) -> exits with RAX (-14 = EFAULT)
-    let Some(pml4_a) = vmm::create_user_pml4() else {
-        crate::printk!("ring3test: out of memory (pml4_a)\n");
-        return;
-    };
-    let code_a = pmm::alloc_frame().unwrap();
-    let stack_a = pmm::alloc_frame().unwrap();
-    vmm::map_page_in(pml4_a, CODE_VA, code_a, vmm::PAGE_USER | vmm::PAGE_WRITABLE).unwrap();
-    vmm::map_page_in(pml4_a, STACK_VA, stack_a, vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE).unwrap();
-
-    let prog_a: [u8; 49] = [
+    let mut prog_a = [0u8; 0x80 + 26];
+    prog_a[..54].copy_from_slice(&[
         0xB8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1 (SYS_WRITE)
         0xBF, 0x01, 0x00, 0x00, 0x00,             // mov edi, 1
         0xBE, 0x80, 0x00, 0x00, 0x40,             // mov esi, 0x40000080
@@ -93,40 +113,39 @@ fn cmd_ring3test() {
         0xBA, 0x08, 0x00, 0x00, 0x00,             // mov edx, 8
         0xCD, 0x80,                               // int 0x80 -> RAX = -14
         0x48, 0x89, 0xC7,                         // mov rdi, rax
-        0xB8, 0x3C,                               // mov eax, 60 (SYS_EXIT) (split below)
-    ];
-    unsafe {
-        let p = code_a as *mut u8;
-        core::ptr::copy_nonoverlapping(prog_a.as_ptr(), p, prog_a.len());
-        p.add(49).write(0x00);
-        p.add(50).write(0x00);
-        p.add(51).write(0x00);
-        p.add(52).write(0xCD);
-        p.add(53).write(0x80);
-        let msg = b"[ring3] hello via syscall\n";
-        core::ptr::copy_nonoverlapping(msg.as_ptr(), p.add(0x80), msg.len());
-    }
+        0xB8, 0x3C,                               // mov eax, 60 (SYS_EXIT)
+        0x00, 0x00, 0x00,                         // imm32 = 60
+        0xCD, 0x80,                               // int 0x80
+    ]);
+    let msg = b"[ring3] hello via syscall\n";
+    prog_a[0x80..0x80 + msg.len()].copy_from_slice(msg);
 
-    let pid_a = sched::spawn_user("ring3_ok", pml4_a, CODE_VA, STACK_VA + 4096).unwrap();
+    let Some((pml4_a, entry_a, rsp_a)) = make_user_image(&prog_a) else {
+        crate::printk!("ring3test: out of memory\n");
+        return;
+    };
+    let Some(pid_a) = sched::spawn_user("ring3_ok", pml4_a, entry_a, rsp_a) else {
+        vmm::destroy_user_pml4(pml4_a);
+        crate::printk!("ring3test: scheduler full\n");
+        return;
+    };
     while sched::is_pid_alive(pid_a) {
         unsafe { hlt(); }
     }
 
     // 2) Process B: attempts direct read from kernel memory [0x100000] -> #PF killed
-    let pml4_b = vmm::create_user_pml4().unwrap();
-    let code_b = pmm::alloc_frame().unwrap();
-    let stack_b = pmm::alloc_frame().unwrap();
-    vmm::map_page_in(pml4_b, CODE_VA, code_b, vmm::PAGE_USER | vmm::PAGE_WRITABLE).unwrap();
-    vmm::map_page_in(pml4_b, STACK_VA, stack_b, vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE).unwrap();
-
     let prog_b: [u8; 7] = [
         0x8B, 0x04, 0x25, 0x00, 0x00, 0x10, 0x00, // mov eax, [0x100000]
     ];
-    unsafe {
-        core::ptr::copy_nonoverlapping(prog_b.as_ptr(), code_b as *mut u8, prog_b.len());
-    }
-
-    let pid_b = sched::spawn_user("ring3_fault", pml4_b, CODE_VA, STACK_VA + 4096).unwrap();
+    let Some((pml4_b, entry_b, rsp_b)) = make_user_image(&prog_b) else {
+        crate::printk!("ring3test: out of memory\n");
+        return;
+    };
+    let Some(pid_b) = sched::spawn_user("ring3_fault", pml4_b, entry_b, rsp_b) else {
+        vmm::destroy_user_pml4(pml4_b);
+        crate::printk!("ring3test: scheduler full\n");
+        return;
+    };
     while sched::is_pid_alive(pid_b) {
         unsafe { hlt(); }
     }
@@ -309,7 +328,7 @@ fn cmd_install(args: &str) {
     let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 32768) };
     match ramfs::read_into(src, buf) {
         Some((n, kind)) => {
-            let res = diskfs::write_file(dst_name, kind, &buf[..n]);
+            let res = diskfs::write_file(dst_name, &buf[..n], kind);
             kmalloc::kfree(buf_ptr);
             match res {
                 Ok(()) => crate::printk!("installed {} -> {} ({} bytes)\n", src, dst, n),
@@ -327,36 +346,16 @@ fn cmd_preempt() {
     use crate::arch::x86_64::io::hlt;
     use crate::mm::{pmm, vmm};
 
-    const CODE_VA: u64 = 0x4000_0000;
-    const STACK_VA: u64 = 0x4000_2000;
-
     // `jmp $` — задача никогда не отдаёт управление добровольно, только по таймеру.
     const SPIN: [u8; 2] = [0xEB, 0xFE];
 
     let mut pids = [0u32; 2];
     for slot in 0..2 {
-        let Some(pml4) = vmm::create_user_pml4() else {
+        let Some((pml4, entry, rsp)) = make_user_image(&SPIN) else {
             crate::printk!("preempt: out of memory\n");
             return;
         };
-        let (Some(code), Some(stack)) = (pmm::alloc_frame(), pmm::alloc_frame()) else {
-            vmm::destroy_user_pml4(pml4);
-            crate::printk!("preempt: out of memory\n");
-            return;
-        };
-        vmm::map_page_in(pml4, CODE_VA, code, vmm::PAGE_USER | vmm::PAGE_WRITABLE).unwrap();
-        vmm::map_page_in(
-            pml4,
-            STACK_VA,
-            stack,
-            vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE,
-        )
-        .unwrap();
-        unsafe {
-            core::ptr::write_bytes(code as *mut u8, 0x90, 4096);
-            core::ptr::copy_nonoverlapping(SPIN.as_ptr(), code as *mut u8, SPIN.len());
-        }
-        match sched::spawn_user("spin", pml4, CODE_VA, STACK_VA + 4096) {
+        match sched::spawn_user("spin", pml4, entry, rsp) {
             Some(pid) => pids[slot] = pid,
             None => {
                 vmm::destroy_user_pml4(pml4);

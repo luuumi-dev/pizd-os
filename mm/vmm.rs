@@ -26,6 +26,9 @@ pub enum VmmError {
     UnalignedAddress,
     HugePageConflict,
     AlreadyMapped,
+    /// Пользовательское отображение запрошено вне USER_BASE..USER_LIMIT либо под
+    /// существующей таблицей без USER: повышать права готовых таблиц запрещено.
+    NotUserRange,
 }
 
 #[repr(C, align(4096))]
@@ -97,8 +100,10 @@ unsafe fn get_or_alloc_table(entry: &mut u64, user: bool) -> Result<&'static mut
         if (*entry & PAGE_HUGE) != 0 {
             return Err(VmmError::HugePageConflict);
         }
+        // Права существующей таблицы не повышаем: иначе map_page_in мог бы
+        // включить USER на общей ядерной PDPT и открыть Ring 3 доступ к ядру.
         if user && (*entry & PAGE_USER) == 0 {
-            *entry |= PAGE_USER;
+            return Err(VmmError::NotUserRange);
         }
         return Ok(phys_to_table(*entry & ADDR_MASK));
     }
@@ -120,6 +125,9 @@ pub fn map_page(virt: u64, phys: u64, flags: u64) -> Result<(), VmmError> {
     }
     let _guard = VMM_LOCK.lock();
     let user = (flags & PAGE_USER) != 0;
+    if user && (virt < USER_BASE || virt >= USER_LIMIT) {
+        return Err(VmmError::NotUserRange);
+    }
     let final_flags = sanitize_flags(flags) | PAGE_PRESENT;
 
     unsafe {
@@ -247,6 +255,9 @@ pub fn map_page_in(pml4_phys: u64, virt: u64, phys: u64, flags: u64) -> Result<(
     }
     let _guard = VMM_LOCK.lock();
     let user = (flags & PAGE_USER) != 0;
+    if user && (virt < USER_BASE || virt >= USER_LIMIT) {
+        return Err(VmmError::NotUserRange);
+    }
     let final_flags = sanitize_flags(flags) | PAGE_PRESENT;
     unsafe {
         let pml4 = phys_to_table(pml4_phys & ADDR_MASK);

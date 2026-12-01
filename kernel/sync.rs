@@ -11,7 +11,7 @@ fn save_flags_and_cli() -> bool {
             "pop {}",
             "cli",
             out(reg) rflags,
-            options(nomem, preserves_flags)
+            options(nomem)
         );
     }
     (rflags & (1 << 9)) != 0

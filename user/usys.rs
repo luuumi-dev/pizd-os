@@ -1,0 +1,190 @@
+//! Пользовательская библиотека системных вызовов (общая для всех программ Ring 3).
+//!
+//! ABI: `int 0x80`, номер в RAX, аргументы в RDI/RSI/RDX/R10.
+//! Все функции возвращают i64: неотрицательное значение или -errno.
+
+#![allow(dead_code)]
+
+use core::arch::asm;
+
+pub const SYS_READ: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_EXIT: u64 = 60;
+pub const SYS_FREAD: u64 = 62;
+pub const SYS_FWRITE: u64 = 63;
+
+pub fn syscall4(num: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") num,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            lateout("rax") ret,
+        );
+    }
+    ret
+}
+
+pub fn syscall3(num: u64, a: u64, b: u64, c: u64) -> i64 {
+    syscall4(num, a, b, c, 0)
+}
+
+pub fn write(fd: u64, bytes: &[u8]) -> i64 {
+    syscall3(SYS_WRITE, fd, bytes.as_ptr() as u64, bytes.len() as u64)
+}
+
+pub fn print(s: &str) -> i64 {
+    write(1, s.as_bytes())
+}
+
+/// Читает строку с консоли (fd 0) без завершающего перевода строки.
+pub fn read_line(buf: &mut [u8]) -> i64 {
+    syscall3(SYS_READ, 0, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+pub fn fread(path: &str, buf: &mut [u8]) -> i64 {
+    syscall4(
+        SYS_FREAD,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
+}
+
+pub fn fwrite(path: &str, data: &[u8]) -> i64 {
+    syscall4(
+        SYS_FWRITE,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        data.as_ptr() as u64,
+        data.len() as u64,
+    )
+}
+
+pub fn getpid() -> u64 {
+    syscall3(SYS_GETPID, 0, 0, 0) as u64
+}
+
+pub fn exit(code: i64) -> ! {
+    unsafe {
+        asm!("int 0x80", in("rax") SYS_EXIT, in("rdi") code as u64, options(noreturn));
+    }
+}
+
+pub fn print_i64(mut v: i64) {
+    let mut buf = [0u8; 21];
+    let mut i = 0;
+    let negative = v < 0;
+    if negative {
+        print("-");
+        v = -v;
+    }
+    if v == 0 {
+        buf[0] = b'0';
+        i = 1;
+    } else {
+        while v > 0 {
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            i += 1;
+        }
+        buf[..i].reverse();
+    }
+    write(1, &buf[..i]);
+}
+
+/// Печатает понятное сообщение об ошибке по отрицательному коду.
+pub fn print_errno(context: &str, code: i64) {
+    print(context);
+    print(": ");
+    match -code {
+        2 => {
+            print("not found");
+        }
+        9 => {
+            print("bad file descriptor");
+        }
+        13 => {
+            print("permission denied");
+        }
+        14 => {
+            print("bad address");
+        }
+        22 => {
+            print("invalid argument");
+        }
+        28 => {
+            print("no space left on device");
+        }
+        34 => {
+            print("result too large");
+        }
+        38 => {
+            print("function not implemented");
+        }
+        _ => {
+            print("error ");
+            print_i64(-code);
+        }
+    }
+    print("\n");
+}
+
+// Программы линкуются без libc, поэтому нужные компилятору символы определяем сами.
+#[no_mangle]
+pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i < n {
+        *dst.add(i) = c as u8;
+        i += 1;
+    }
+    dst
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i < n {
+        *dst.add(i) = *src.add(i);
+        i += 1;
+    }
+    dst
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if (dst as usize) < (src as usize) {
+        return memcpy(dst, src, n);
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        *dst.add(i) = *src.add(i);
+    }
+    dst
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let mut i = 0;
+    while i < n {
+        let x = *a.add(i);
+        let y = *b.add(i);
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        i += 1;
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    memcmp(a, b, n)
+}

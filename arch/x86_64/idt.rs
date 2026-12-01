@@ -102,6 +102,46 @@ pub fn init() {
     }
 }
 
+#[inline]
+fn fs_errno(e: &'static str) -> u64 {
+    let code: i64 = match e {
+        "not found" => 2,                    // ENOENT
+        "buffer too small for file" => 34,   // ERANGE
+        "file too large for RUSTFS (max 64 KiB)" => 28, // ENOSPC
+        "RUSTFS: not enough free space" => 28,
+        "not mounted" => 5,                  // EIO
+        _ => 5,
+    };
+    (-code) as u64
+}
+
+/// Строка из пользовательского пространства. Возвращаемый lifetime — внутренняя
+/// условность ядра: ссылка действительна только на время системного вызова.
+fn user_path(ptr: u64, len: u64) -> Option<&'static str> {
+    let len = len as usize;
+    if len == 0 || len > 64 {
+        return None;
+    }
+    let cr3 = unsafe { crate::arch::x86_64::io::read_cr3() };
+    if !crate::mm::vmm::is_user_range_mapped(cr3, ptr, len, false) {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+    core::str::from_utf8(bytes).ok()
+}
+
+fn user_buf(ptr: u64, len: u64, need_write: bool) -> Option<&'static mut [u8]> {
+    let len = len as usize;
+    if len == 0 {
+        return Some(&mut []);
+    }
+    let cr3 = unsafe { crate::arch::x86_64::io::read_cr3() };
+    if !crate::mm::vmm::is_user_range_mapped(cr3, ptr, len, need_write) {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
+}
+
 #[no_mangle]
 pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
     match tf.vector {
@@ -147,6 +187,67 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 39 => {
                     // SYS_GETPID
                     tf.rax = sched::current_pid() as u64;
+                }
+                0 => {
+                    // SYS_READ(fd, buf, len) — пока только консоль (fd 0)
+                    if tf.rdi != 0 {
+                        tf.rax = (-9i64) as u64; // -EBADF
+                        return;
+                    }
+                    let ptr = tf.rsi;
+                    let len = tf.rdx as usize;
+                    if len == 0 {
+                        tf.rax = 0;
+                        return;
+                    }
+                    if from_user {
+                        let cr3 = unsafe { crate::arch::x86_64::io::read_cr3() };
+                        if !crate::mm::vmm::is_user_range_mapped(cr3, ptr, len, true) {
+                            tf.rax = (-14i64) as u64; // -EFAULT
+                            return;
+                        }
+                    }
+                    let mut line = [0u8; crate::drivers::tty::LINE_MAX];
+                    // Обработчик int 0x80 выполняется с IF=0, поэтому hlt() в ожидании
+                    // ввода уснул бы навсегда. На время блокирующего чтения включаем
+                    // прерывания; iretq всё равно восстановит IF из кадра.
+                    unsafe { crate::arch::x86_64::io::sti(); }
+                    let res = crate::drivers::tty::read_line("", &mut line);
+                    unsafe { crate::arch::x86_64::io::cli(); }
+                    match res {
+                        Some(s) => {
+                            let n = s.len().min(len);
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(s.as_ptr(), ptr as *mut u8, n);
+                            }
+                            tf.rax = n as u64;
+                        }
+                        None => tf.rax = (-4i64) as u64, // -EINTR
+                    }
+                }
+                62 => {
+                    // SYS_FREAD(path_ptr, path_len, buf, len)
+                    let (Some(path), Some(out)) = (user_path(tf.rdi, tf.rsi), user_buf(tf.rdx, tf.r10, true))
+                    else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    tf.rax = match crate::fs::path::read(path, out) {
+                        Ok((n, _)) => n as u64,
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                63 => {
+                    // SYS_FWRITE(path_ptr, path_len, buf, len)
+                    let (Some(path), Some(data)) = (user_path(tf.rdi, tf.rsi), user_buf(tf.rdx, tf.r10, false))
+                    else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    tf.rax = match crate::fs::path::write(path, data, crate::fs::ramfs::FileKind::Text) {
+                        Ok(()) => data.len() as u64,
+                        Err(e) => fs_errno(e),
+                    };
                 }
                 60 => {
                     // SYS_EXIT(code)

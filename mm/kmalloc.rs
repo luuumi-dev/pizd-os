@@ -2,10 +2,13 @@ use crate::kernel::sync::IrqSpinLock;
 
 const HEAP_SIZE: usize = crate::sysconf::HEAP_KB * 1024;
 
+const BLOCK_MAGIC: u32 = 0x4B42_4C4B; // "KBLK"
+
 #[repr(C, align(16))]
 struct Block {
-    size: usize,
+    magic: u32,
     free: bool,
+    size: usize,
     next: *mut Block,
 }
 
@@ -32,6 +35,7 @@ pub fn init() {
     let mut h = HEAP.lock();
     unsafe {
         let base = h.mem.as_mut_ptr() as *mut Block;
+        (*base).magic = BLOCK_MAGIC;
         (*base).size = HEAP_SIZE - core::mem::size_of::<Block>();
         (*base).free = true;
         (*base).next = core::ptr::null_mut();
@@ -57,6 +61,7 @@ pub fn kmalloc(req: usize) -> *mut u8 {
                 let hdr_sz = core::mem::size_of::<Block>();
                 if (*cur).size >= size + hdr_sz + 16 {
                     let next_blk = (cur as *mut u8).add(hdr_sz + size) as *mut Block;
+                    (*next_blk).magic = BLOCK_MAGIC;
                     (*next_blk).size = (*cur).size - size - hdr_sz;
                     (*next_blk).free = true;
                     (*next_blk).next = (*cur).next;
@@ -77,8 +82,19 @@ pub fn kfree(ptr: *mut u8) {
         return;
     }
     let h = HEAP.lock();
+    let hdr_sz = core::mem::size_of::<Block>();
+    let base = h.mem.as_ptr() as usize;
+    let addr = ptr as usize;
+    // Указатель вне кучи или на заголовок без метки не освобождаем: это ошибка
+    // вызывающего, а не повод испортить список блоков.
+    if addr < base + hdr_sz || addr >= base + HEAP_SIZE {
+        return;
+    }
     unsafe {
-        let blk = ptr.sub(core::mem::size_of::<Block>()) as *mut Block;
+        let blk = ptr.sub(hdr_sz) as *mut Block;
+        if (*blk).magic != BLOCK_MAGIC || (*blk).free {
+            return;
+        }
         (*blk).free = true;
         let mut cur = h.head;
         while !cur.is_null() && !(*cur).next.is_null() {

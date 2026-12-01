@@ -95,7 +95,7 @@ fn redraw_line(prompt: &str, buf: &[u8], len: usize, cursor: usize) {
         crate::printk!("{}", b as char);
     }
     crate::printk!(" \x08");
-    let back = len - cursor;
+    let back = len.saturating_sub(cursor);
     for _ in 0..back {
         serial::write_byte(0x08);
     }

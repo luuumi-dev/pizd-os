@@ -285,7 +285,7 @@ pub fn mount() -> Result<Info, &'static str> {
 }
 
 /// Создаёт файл или полностью заменяет содержимое существующего.
-pub fn write_file(name: &str, kind: FileKind, data: &[u8]) -> Result<(), &'static str> {
+pub fn write_file(name: &str, data: &[u8], kind: FileKind) -> Result<(), &'static str> {
     if name.is_empty() || name.len() > MAX_NAME {
         return Err("name must be 1..=32 bytes");
     }
