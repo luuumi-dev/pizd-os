@@ -596,12 +596,15 @@ fn cmd_install(args: &str) {
         crate::printk!("install: destination must be /mnt/<path>\n");
         return;
     };
-    let buf_ptr = kmalloc::kmalloc(32768);
+    // Буфер равен максимальному загружаемому образу, иначе рабочий стол
+    // (около 85 КиБ) не установить на диск.
+    let cap = crate::kernel::exec::EXEC_MAX;
+    let buf_ptr = kmalloc::kmalloc(cap);
     if buf_ptr.is_null() {
         crate::printk!("install: out of heap\n");
         return;
     }
-    let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 32768) };
+    let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, cap) };
     match ramfs::read_into(src, buf) {
         Ok((n, kind)) => {
             let res = diskfs::write_file(dst_path, &buf[..n], kind);

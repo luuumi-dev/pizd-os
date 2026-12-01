@@ -214,6 +214,14 @@ def filesystem_test():
             # Destructive format must refuse while files exist.
             assert b'rerun' in vm.command('mkfs')
             assert b'hello.elf' in vm.command('ls /mnt')
+
+            # Файл крупнее 16 блоков (64 КиБ) требует косвенного блока.
+            out = vm.command('install utui.elf /mnt/utui.elf')
+            assert b'installed utui.elf -> /mnt/utui.elf' in out, out
+            assert b'too large' not in out, out
+            out = vm.command('ls /mnt')
+            m = re.search(rb'utui\.elf\s+(\d+) B', out)
+            assert m and int(m.group(1)) > 65536, out
         finally:
             vm.close()
 
@@ -266,6 +274,14 @@ def filesystem_test():
             vm.to_kernel()
             assert b'not found' in vm.command('cat /mnt/note')
             assert b'hello.elf' in vm.command('ls /mnt')
+            # Большой файл пережил перезагрузку и читается целиком: запуск
+            # рабочего стола с диска разбирает 85 КиБ через косвенный блок.
+            out = vm.command('ls /mnt')
+            assert b'utui.elf' in out, out
+            vm.send('run /mnt/utui.elf\n')
+            vm.until(b'[desktop ready]')
+            vm.send('\x11')
+            vm.until(KERNEL_PROMPT)
         finally:
             vm.close()
         print('PASS: RUSTFS mkfs, dirs, nested write/cat/install/run, ring3 uedit/ucat via syscalls, mkfs guard, rm, persistence across 3 boots')

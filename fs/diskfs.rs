@@ -32,13 +32,16 @@ const TABLE_BLOCKS: u64 = (TABLE_BYTES / BLOCK_SIZE) as u64;
 const DATA_START: u64 = TABLE_BLOCK + TABLE_BLOCKS;
 const ROOT_INODE: u32 = 0;
 const DIRECT_BLOCKS: usize = 16;
+/// Один косвенный блок: 4 КиБ / 4 байта указателя.
+const INDIRECT_POINTERS: usize = BLOCK_SIZE / 4;
+const MAX_BLOCKS_PER_FILE: usize = DIRECT_BLOCKS + INDIRECT_POINTERS;
 const MAX_NAME: usize = 32;
 const ENTRY_SIZE: usize = 40;
 const ENTRIES_PER_BLOCK: usize = BLOCK_SIZE / ENTRY_SIZE;
 const MAX_BLOCKS: u64 = 4096;
 const MAX_DEPTH: usize = 8;
 
-pub const MAX_FILE_SIZE: usize = DIRECT_BLOCKS * BLOCK_SIZE;
+pub const MAX_FILE_SIZE: usize = MAX_BLOCKS_PER_FILE * BLOCK_SIZE;
 
 // Суперблок.
 const SB_VERSION: usize = 8;
@@ -57,6 +60,8 @@ const I_NAME: usize = 4;
 const I_SIZE: usize = 36;
 const I_BLOCKS: usize = 40;
 const I_BLOCK0: usize = 48;
+/// Указатель на косвенный блок; 0 — его нет. Лежит после I_GID.
+const I_INDIRECT: usize = 116;
 const I_MODE: usize = 44;
 const I_UID: usize = 46;
 const I_GID: usize = 112;
@@ -134,6 +139,8 @@ struct DiskFsState {
     table_valid: bool,
     table: [u8; TABLE_BYTES],
     blk: [u8; BLOCK_SIZE],
+    /// Указатели косвенного блока текущего файла.
+    indirect: [u32; INDIRECT_POINTERS],
 }
 
 impl DiskFsState {
@@ -144,6 +151,7 @@ impl DiskFsState {
             table_valid: false,
             table: [0; TABLE_BYTES],
             blk: [0; BLOCK_SIZE],
+            indirect: [0; INDIRECT_POINTERS],
         }
     }
 
@@ -159,7 +167,10 @@ impl DiskFsState {
 
     /// Копирует метаданные inode, чтобы не держать заимствование таблицы
     /// во время блочного ввода-вывода.
-    fn inode_meta(&self, idx: u32) -> Result<(u8, usize, u32, [u32; DIRECT_BLOCKS]), &'static str> {
+    fn inode_meta(
+        &self,
+        idx: u32,
+    ) -> Result<(u8, usize, u32, [u32; DIRECT_BLOCKS], u32), &'static str> {
         if idx >= INODE_COUNT {
             return Err("bad inode");
         }
@@ -167,12 +178,19 @@ impl DiskFsState {
         if inode[I_USED] == 0 {
             return Err("not found");
         }
-        let count = (le_u32(inode, I_BLOCKS) as usize).min(DIRECT_BLOCKS);
+        let total = le_u32(inode, I_BLOCKS) as usize;
+        let direct = total.min(DIRECT_BLOCKS);
         let mut blocks = [0u32; DIRECT_BLOCKS];
-        for (i, b) in blocks.iter_mut().take(count).enumerate() {
+        for (i, b) in blocks.iter_mut().take(direct).enumerate() {
             *b = le_u32(inode, I_BLOCK0 + i * 4);
         }
-        Ok((inode[I_KIND], le_u32(inode, I_SIZE) as usize, count as u32, blocks))
+        Ok((
+            inode[I_KIND],
+            le_u32(inode, I_SIZE) as usize,
+            total as u32,
+            blocks,
+            le_u32(inode, I_INDIRECT),
+        ))
     }
 
     /// Права и владелец узла.
@@ -183,6 +201,23 @@ impl DiskFsState {
             u16::from_le_bytes([inode[I_UID], inode[I_UID + 1]]),
             u16::from_le_bytes([inode[I_GID], inode[I_GID + 1]]),
         )
+    }
+
+    /// Записывает массив косвенных указателей в блок.
+    fn store_indirect(&mut self, block: u32) -> Result<(), &'static str> {
+        for i in 0..INDIRECT_POINTERS {
+            put_u32(&mut self.blk, i * 4, self.indirect[i]);
+        }
+        self.write_block(block as u64)
+    }
+
+    /// Читает косвенный блок файла в массив.
+    fn load_indirect(&mut self, block: u32) -> Result<(), &'static str> {
+        self.read_block(block as u64)?;
+        for i in 0..INDIRECT_POINTERS {
+            self.indirect[i] = le_u32(&self.blk, i * 4);
+        }
+        Ok(())
     }
 
     fn read_block(&mut self, block: u64) -> Result<(), &'static str> {
@@ -215,25 +250,38 @@ impl DiskFsState {
         Ok(())
     }
 
-    fn used_bitmap(&self, skip: Option<u32>) -> [u64; MAX_BLOCKS as usize / 64] {
+    fn used_bitmap(
+        &mut self,
+        skip: Option<u32>,
+    ) -> Result<[u64; MAX_BLOCKS as usize / 64], &'static str> {
         let mut bitmap = [0u64; MAX_BLOCKS as usize / 64];
         for idx in 0..INODE_COUNT {
             if Some(idx) == skip {
                 continue;
             }
-            let inode = self.inode(idx);
+            let mut inode = [0u8; INODE_SIZE];
+            inode.copy_from_slice(self.inode(idx));
             if inode[I_USED] == 0 {
                 continue;
             }
-            let count = (le_u32(inode, I_BLOCKS) as usize).min(DIRECT_BLOCKS);
-            for i in 0..count {
-                let blk = le_u32(inode, I_BLOCK0 + i * 4) as usize;
-                if blk < MAX_BLOCKS as usize {
-                    bitmap[blk / 64] |= 1u64 << (blk % 64);
+            let count = le_u32(&inode, I_BLOCKS) as usize;
+            let direct = count.min(DIRECT_BLOCKS);
+            for i in 0..direct {
+                mark(&mut bitmap, le_u32(&inode, I_BLOCK0 + i * 4));
+            }
+            let indirect = le_u32(&inode, I_INDIRECT);
+            if indirect != 0 {
+                mark(&mut bitmap, indirect);
+                let extra = count.saturating_sub(DIRECT_BLOCKS);
+                if extra > 0 {
+                    self.read_block(indirect as u64)?;
+                    for i in 0..extra.min(INDIRECT_POINTERS) {
+                        mark(&mut bitmap, le_u32(&self.blk, i * 4));
+                    }
                 }
             }
         }
-        bitmap
+        Ok(bitmap)
     }
 
     fn alloc_block(
@@ -260,12 +308,13 @@ impl DiskFsState {
 
     /// Ищет компонент `name` в каталоге `dir`.
     fn dir_lookup(&mut self, dir: u32, name: &str) -> Result<u32, &'static str> {
-        let (kind, _, count, blocks) = self.inode_meta(dir)?;
+        let (kind, _, count, blocks, _) = self.inode_meta(dir)?;
         if kind != KIND_DIR {
             return Err("not a directory");
         }
+        let dir_blocks = (count as usize).min(DIRECT_BLOCKS);
         let want = name.as_bytes();
-        for i in 0..count as usize {
+        for i in 0..dir_blocks {
             self.read_block(blocks[i] as u64)?;
             for e in 0..ENTRIES_PER_BLOCK {
                 let off = e * ENTRY_SIZE;
@@ -300,12 +349,12 @@ impl DiskFsState {
     /// новый блок каталога.
     fn dir_link(&mut self, dir: u32, name: &str, inode: u32, kind: u8) -> Result<(), &'static str> {
         let want = name.as_bytes();
-        let (dk, dsize, count, mut blocks) = self.inode_meta(dir)?;
+        let (dk, dsize, count, mut blocks, _) = self.inode_meta(dir)?;
         if dk != KIND_DIR {
             return Err("not a directory");
         }
 
-        let mut bitmap = self.used_bitmap(None);
+        let mut bitmap = self.used_bitmap(None)?;
         for i in 0..count as usize {
             self.read_block(blocks[i] as u64)?;
             for e in 0..ENTRIES_PER_BLOCK {
@@ -348,11 +397,12 @@ impl DiskFsState {
     /// Удаляет запись из каталога. Возвращает номер inode.
     fn dir_unlink(&mut self, dir: u32, name: &str) -> Result<u32, &'static str> {
         let want = name.as_bytes();
-        let (dk, _, count, blocks) = self.inode_meta(dir)?;
+        let (dk, _, count, blocks, _) = self.inode_meta(dir)?;
         if dk != KIND_DIR {
             return Err("not a directory");
         }
-        for i in 0..count as usize {
+        let dir_blocks = (count as usize).min(DIRECT_BLOCKS);
+        for i in 0..dir_blocks {
             self.read_block(blocks[i] as u64)?;
             for e in 0..ENTRIES_PER_BLOCK {
                 let off = e * ENTRY_SIZE;
@@ -374,6 +424,13 @@ impl DiskFsState {
 }
 
 static FS: IrqSpinLock<DiskFsState> = IrqSpinLock::new(DiskFsState::new());
+
+fn mark(bitmap: &mut [u64; MAX_BLOCKS as usize / 64], blk: u32) {
+    let b = blk as usize;
+    if b < MAX_BLOCKS as usize {
+        bitmap[b / 64] |= 1u64 << (b % 64);
+    }
+}
 
 fn le_u32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -506,7 +563,7 @@ pub fn mount() -> Result<Info, &'static str> {
     if fs.inode(ROOT_INODE)[I_USED] == 0 || fs.inode(ROOT_INODE)[I_KIND] != KIND_DIR {
         return Err("corrupt RUSTFS root directory");
     }
-    let bitmap = fs.used_bitmap(None);
+    let bitmap = fs.used_bitmap(None)?;
     let used_blocks = bitmap.iter().map(|w| w.count_ones() as u64).sum();
     // Корневой inode — не пользовательский файл, его не считаем.
     let files = (1..INODE_COUNT).filter(|&i| fs.inode(i)[I_USED] != 0).count();
@@ -536,7 +593,7 @@ pub fn write_file(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'stati
         return Err("empty path");
     }
     if data.len() > MAX_FILE_SIZE {
-        return Err("file too large for RUSTFS (max 64 KiB)");
+        return Err("file too large for RUSTFS");
     }
     if !virtio_blk::is_ready() {
         return Err("no block device");
@@ -550,7 +607,6 @@ pub fn write_file(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'stati
 
     let (parent_path, name) = split_parent(path);
     let parent = fs.resolve(parent_path)?;
-
     let existing = fs.dir_lookup(parent, name).ok();
     let previous_owner = existing.map(|idx| fs.inode_owner(idx));
     let inode_idx = match existing {
@@ -568,11 +624,20 @@ pub fn write_file(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'stati
     }
 
     let needed = data.len().div_ceil(BLOCK_SIZE);
-    let mut bitmap = fs.used_bitmap(Some(inode_idx));
+    let mut bitmap = fs.used_bitmap(Some(inode_idx))?;
     let mut hint = DATA_START;
     let mut blocks = [0u32; DIRECT_BLOCKS];
-    for slot in blocks.iter_mut().take(needed) {
+    let direct = needed.min(DIRECT_BLOCKS);
+    for slot in blocks.iter_mut().take(direct) {
         *slot = fs.alloc_block(&mut bitmap, &mut hint)?;
+    }
+    let mut indirect_block = 0u32;
+    let mut extra = [0u32; INDIRECT_POINTERS];
+    if needed > DIRECT_BLOCKS {
+        indirect_block = fs.alloc_block(&mut bitmap, &mut hint)?;
+        for slot in extra.iter_mut().take(needed - DIRECT_BLOCKS) {
+            *slot = fs.alloc_block(&mut bitmap, &mut hint)?;
+        }
     }
 
     for i in 0..needed {
@@ -580,7 +645,16 @@ pub fn write_file(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'stati
         let end = (start + BLOCK_SIZE).min(data.len());
         fs.blk[..end - start].copy_from_slice(&data[start..end]);
         fs.blk[end - start..].fill(0);
-        fs.write_block(blocks[i] as u64)?;
+        let blk = if i < DIRECT_BLOCKS {
+            blocks[i]
+        } else {
+            extra[i - DIRECT_BLOCKS]
+        };
+        fs.write_block(blk as u64)?;
+    }
+    if indirect_block != 0 {
+        fs.indirect = extra;
+        fs.store_indirect(indirect_block)?;
     }
 
     let kind_byte = match kind {
@@ -613,7 +687,8 @@ pub fn write_file(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'stati
     inode[I_NAME..I_NAME + name.len()].copy_from_slice(name.as_bytes());
     put_u32(inode, I_SIZE, data.len() as u32);
     put_u32(inode, I_BLOCKS, needed as u32);
-    for i in 0..needed {
+    put_u32(inode, I_INDIRECT, indirect_block);
+    for i in 0..direct {
         put_u32(inode, I_BLOCK0 + i * 4, blocks[i]);
     }
 
@@ -651,7 +726,7 @@ pub fn mkdir(path: &str) -> Result<(), &'static str> {
         return Err("RUSTFS is full (64 inodes max)");
     };
 
-    let mut bitmap = fs.used_bitmap(None);
+    let mut bitmap = fs.used_bitmap(None)?;
     let mut hint = DATA_START;
     let block = fs.alloc_block(&mut bitmap, &mut hint)?;
     fs.blk.fill(0);
@@ -690,22 +765,36 @@ pub fn read_file(path: &str, out: &mut [u8]) -> Result<(usize, FileKind), &'stat
     fs.load_table()?;
 
     let idx = fs.resolve(path)?;
-    let (kind, size, count, blocks) = fs.inode_meta(idx)?;
+    let (kind, size, count, blocks, indirect) = fs.inode_meta(idx)?;
     if kind == KIND_DIR {
         return Err("is a directory");
     }
     if size > out.len() {
         return Err("buffer too small for file");
     }
-    if count as usize > DIRECT_BLOCKS || size > count as usize * BLOCK_SIZE {
+    if count as usize > MAX_BLOCKS_PER_FILE || size > count as usize * BLOCK_SIZE {
         return Err("corrupt RUSTFS inode");
+    }
+    if count as usize > DIRECT_BLOCKS {
+        if indirect == 0 {
+            return Err("corrupt RUSTFS inode");
+        }
+        fs.load_indirect(indirect)?;
     }
     for i in 0..count as usize {
         let start = i * BLOCK_SIZE;
         if start >= size {
             break;
         }
-        fs.read_block(blocks[i] as u64)?;
+        let blk = if i < DIRECT_BLOCKS {
+            blocks[i]
+        } else {
+            fs.indirect[i - DIRECT_BLOCKS]
+        };
+        if blk == 0 {
+            return Err("corrupt RUSTFS inode");
+        }
+        fs.read_block(blk as u64)?;
         let end = (start + BLOCK_SIZE).min(size);
         out[start..end].copy_from_slice(&fs.blk[..end - start]);
     }
@@ -731,7 +820,7 @@ pub fn stat(path: &str) -> Result<(Kind, usize, u16, u16, u16), &'static str> {
     }
     fs.load_table()?;
     let idx = fs.resolve(path)?;
-    let (kind, size, _, _) = fs.inode_meta(idx)?;
+    let (kind, size, _, _, _) = fs.inode_meta(idx)?;
     let (mode, uid, gid) = fs.inode_owner(idx);
     Ok((Kind::from_u8(kind), size, mode, uid, gid))
 }
@@ -750,22 +839,39 @@ pub fn read_at(path: &str, offset: usize, out: &mut [u8]) -> Result<usize, &'sta
     }
     fs.load_table()?;
     let idx = fs.resolve(path)?;
-    let (kind, size, count, blocks) = fs.inode_meta(idx)?;
+    let (kind, size, count, blocks, indirect) = fs.inode_meta(idx)?;
     if kind == KIND_DIR {
         return Err("is a directory");
     }
     if offset >= size || out.is_empty() {
         return Ok(0);
     }
+    if count as usize > MAX_BLOCKS_PER_FILE || size > count as usize * BLOCK_SIZE {
+        return Err("corrupt RUSTFS inode");
+    }
+    if count as usize > DIRECT_BLOCKS {
+        if indirect == 0 {
+            return Err("corrupt RUSTFS inode");
+        }
+        fs.load_indirect(indirect)?;
+    }
     let want = (size - offset).min(out.len());
     let mut done = 0usize;
     while done < want {
         let pos = offset + done;
-        let blk = pos / BLOCK_SIZE;
-        if blk >= count as usize {
+        let blk_idx = pos / BLOCK_SIZE;
+        if blk_idx >= count as usize {
             break;
         }
-        fs.read_block(blocks[blk] as u64)?;
+        let blk = if blk_idx < DIRECT_BLOCKS {
+            blocks[blk_idx]
+        } else {
+            fs.indirect[blk_idx - DIRECT_BLOCKS]
+        };
+        if blk == 0 {
+            return Err("corrupt RUSTFS inode");
+        }
+        fs.read_block(blk as u64)?;
         let within = pos % BLOCK_SIZE;
         let chunk = (BLOCK_SIZE - within).min(want - done);
         out[done..done + chunk].copy_from_slice(&fs.blk[within..within + chunk]);
@@ -784,7 +890,7 @@ pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
     }
     let end = offset + data.len();
     if end > MAX_FILE_SIZE {
-        return Err("file too large for RUSTFS (max 64 KiB)");
+        return Err("file too large for RUSTFS");
     }
     if !virtio_blk::is_ready() {
         return Err("no block device");
@@ -795,24 +901,51 @@ pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
     }
     fs.load_table()?;
     let idx = fs.resolve(path)?;
-    let (kind, mut size, mut count, mut blocks) = fs.inode_meta(idx)?;
+    let (kind, mut size, mut count, mut blocks, indirect) = fs.inode_meta(idx)?;
     if kind == KIND_DIR {
         return Err("is a directory");
     }
 
     let need = end.div_ceil(BLOCK_SIZE);
-    if need > DIRECT_BLOCKS {
-        return Err("file too large for RUSTFS (max 64 KiB)");
+    if need > MAX_BLOCKS_PER_FILE {
+        return Err("file too large for RUSTFS");
     }
+
+    let mut indirect_block = indirect;
+    let mut extra = [0u32; INDIRECT_POINTERS];
+    if indirect_block != 0 {
+        fs.load_indirect(indirect_block)?;
+        extra = fs.indirect;
+    }
+
     if need > count as usize {
-        let mut bitmap = fs.used_bitmap(Some(idx));
+        let mut bitmap = fs.used_bitmap(Some(idx))?;
         let mut hint = DATA_START;
-        for slot in blocks.iter_mut().take(need).skip(count as usize) {
+        let old = count as usize;
+        // Прямые блоки.
+        let direct_old = old.min(DIRECT_BLOCKS);
+        let direct_new = need.min(DIRECT_BLOCKS);
+        for slot in blocks.iter_mut().take(direct_new).skip(direct_old) {
             let block = fs.alloc_block(&mut bitmap, &mut hint)?;
             *slot = block;
-            // Новый блок должен читаться нулями, а не мусором с диска.
             fs.blk.fill(0);
             fs.write_block(block as u64)?;
+        }
+        // Косвенные блоки.
+        if need > DIRECT_BLOCKS {
+            if indirect_block == 0 {
+                indirect_block = fs.alloc_block(&mut bitmap, &mut hint)?;
+                fs.blk.fill(0);
+                fs.write_block(indirect_block as u64)?;
+            }
+            let extra_old = old.saturating_sub(DIRECT_BLOCKS);
+            let extra_new = need - DIRECT_BLOCKS;
+            for slot in extra.iter_mut().take(extra_new).skip(extra_old) {
+                let block = fs.alloc_block(&mut bitmap, &mut hint)?;
+                *slot = block;
+                fs.blk.fill(0);
+                fs.write_block(block as u64)?;
+            }
         }
         count = need as u32;
     }
@@ -820,13 +953,26 @@ pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
     let mut done = 0usize;
     while done < data.len() {
         let pos = offset + done;
-        let blk = pos / BLOCK_SIZE;
-        fs.read_block(blocks[blk] as u64)?;
+        let blk_idx = pos / BLOCK_SIZE;
+        let blk = if blk_idx < DIRECT_BLOCKS {
+            blocks[blk_idx]
+        } else {
+            extra[blk_idx - DIRECT_BLOCKS]
+        };
+        if blk == 0 {
+            return Err("corrupt RUSTFS inode");
+        }
+        fs.read_block(blk as u64)?;
         let within = pos % BLOCK_SIZE;
         let chunk = (BLOCK_SIZE - within).min(data.len() - done);
         fs.blk[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
-        fs.write_block(blocks[blk] as u64)?;
+        fs.write_block(blk as u64)?;
         done += chunk;
+    }
+
+    if indirect_block != 0 {
+        fs.indirect = extra;
+        fs.store_indirect(indirect_block)?;
     }
 
     if end > size {
@@ -835,8 +981,10 @@ pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
     let inode = fs.inode_mut(idx);
     put_u32(inode, I_SIZE, size as u32);
     put_u32(inode, I_BLOCKS, count);
-    for (i, block) in blocks.iter().enumerate().take(count as usize) {
-        put_u32(inode, I_BLOCK0 + i * 4, *block);
+    put_u32(inode, I_INDIRECT, indirect_block);
+    let direct = (count as usize).min(DIRECT_BLOCKS);
+    for i in 0..direct {
+        put_u32(inode, I_BLOCK0 + i * 4, blocks[i]);
     }
     fs.store_table()?;
     virtio_blk::flush()?;
@@ -886,9 +1034,10 @@ pub fn remove(path: &str) -> Result<(), &'static str> {
     let parent = fs.resolve(parent_path)?;
     let idx = fs.dir_lookup(parent, name)?;
 
-    let (kind, _, count, blocks) = fs.inode_meta(idx)?;
+    let (kind, _, count, blocks, _) = fs.inode_meta(idx)?;
     if kind == KIND_DIR {
-        for i in 0..count as usize {
+        let dir_blocks = (count as usize).min(DIRECT_BLOCKS);
+        for i in 0..dir_blocks {
             fs.read_block(blocks[i] as u64)?;
             for e in 0..ENTRIES_PER_BLOCK {
                 if fs.blk[e * ENTRY_SIZE + E_USED] != 0 {
@@ -920,13 +1069,14 @@ pub fn list_dir(path: &str, out: &mut [Entry]) -> Result<usize, &'static str> {
     fs.load_table()?;
 
     let idx = fs.resolve(path)?;
-    let (kind, _, count, blocks) = fs.inode_meta(idx)?;
+    let (kind, _, count, blocks, _) = fs.inode_meta(idx)?;
     if kind != KIND_DIR {
         return Err("not a directory");
     }
 
+    let dir_blocks = (count as usize).min(DIRECT_BLOCKS);
     let mut n = 0usize;
-    for i in 0..count as usize {
+    for i in 0..dir_blocks {
         fs.read_block(blocks[i] as u64)?;
         for e in 0..ENTRIES_PER_BLOCK {
             if n >= out.len() {
@@ -945,7 +1095,7 @@ pub fn list_dir(path: &str, out: &mut [Entry]) -> Result<usize, &'static str> {
             out[n].kind = Kind::from_u8(fs.blk[off + E_KIND]);
             out[n].size = fs
                 .inode_meta(entry_inode)
-                .map(|(_, size, _, _)| size)
+                .map(|(_, size, _, _, _)| size)
                 .unwrap_or(0);
             n += 1;
         }
@@ -962,7 +1112,7 @@ pub fn info() -> Option<Info> {
         return None;
     }
     fs.load_table().ok()?;
-    let bitmap = fs.used_bitmap(None);
+    let bitmap = fs.used_bitmap(None).ok()?;
     Some(Info {
         total_blocks: fs.total_blocks,
         used_blocks: bitmap.iter().map(|w| w.count_ones() as u64).sum(),
