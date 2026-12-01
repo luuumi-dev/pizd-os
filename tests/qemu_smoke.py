@@ -361,7 +361,16 @@ def filesystem_test():
             vm.until(b'busy loop')
             vm.send('\x03')
             out = vm.until(USH_PROMPT)
-            assert b'interrupted (Ctrl+C)' in out and b'^C' in out, out
+            assert b'terminated by signal 2' in out and b'^C' in out, out
+            # Программа, игнорирующая SIGINT, должна умирать от второго Ctrl+C.
+            vm.process.stdin.write(b'run usig.elf\n')
+            vm.process.stdin.flush()
+            vm.until(b'ignoring SIGINT')
+            vm.send('\x03')
+            time.sleep(1)
+            vm.send('\x03')
+            out = vm.until(USH_PROMPT)
+            assert b'terminated by signal 9' in out, out
             out = vm.command('ps')
             assert b'spin' not in out, out
             vm.process.stdin.write(b'exit\n')

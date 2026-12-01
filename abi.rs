@@ -59,6 +59,18 @@ pub const SYS_UNLINK: u64 = 19;
 /// `getdents(fd, buf, len) -> bytes | -errno`
 pub const SYS_GETDENTS: u64 = 20;
 
+// --- Сигналы (номера общепринятые) ---
+pub const SIGHUP: u32 = 1;
+pub const SIGINT: u32 = 2;
+pub const SIGQUIT: u32 = 3;
+pub const SIGKILL: u32 = 9;
+pub const SIGSEGV: u32 = 11;
+pub const SIGTERM: u32 = 15;
+
+/// `signal(sig, disposition)`: 0 — по умолчанию (завершить), 1 — игнорировать.
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+
 // --- Флаги open ---
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
@@ -83,6 +95,8 @@ pub const SYS_SETUID: u64 = 23;
 pub const SYS_SETGID: u64 = 24;
 /// `chmod(path, path_len, mode)` — владелец или root
 pub const SYS_CHMOD: u64 = 25;
+/// `signal(sig, disposition)` — SIG_DFL или SIG_IGN
+pub const SYS_SIGNAL: u64 = 26;
 
 // --- Диагностика и временные расширения (128..=255) ---
 /// `ps(buf, len) -> bytes`
@@ -130,6 +144,7 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_SETUID, name: "setuid", argc: 1, implemented: true },
     SyscallSpec { num: SYS_SETGID, name: "setgid", argc: 1, implemented: true },
     SyscallSpec { num: SYS_CHMOD, name: "chmod", argc: 3, implemented: true },
+    SyscallSpec { num: SYS_SIGNAL, name: "signal", argc: 2, implemented: true },
     SyscallSpec { num: SYS_PS, name: "ps", argc: 2, implemented: true },
     SyscallSpec { num: SYS_LIST, name: "list", argc: 4, implemented: true },
     SyscallSpec { num: SYS_FREAD, name: "fread", argc: 4, implemented: true },

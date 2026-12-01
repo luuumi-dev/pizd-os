@@ -266,12 +266,18 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
             }
             "kill" => {
                 if rest.is_empty() {
-                    print("usage: kill <pid>\n");
+                    print("usage: kill <pid> [signal]\n");
                     continue;
                 }
-                match rest.parse::<u64>() {
+                let mut parts = rest.split_whitespace();
+                let pid_arg = parts.next().unwrap_or("");
+                let sig = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(SIGTERM as u64);
+                match pid_arg.parse::<u64>() {
                     Ok(pid) => {
-                        let r = kill(pid);
+                        let r = kill(pid, sig);
                         if r < 0 {
                             print_errno("kill", r);
                         } else {
@@ -339,7 +345,7 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                     continue;
                 }
                 let code = waitpid(pid as u64);
-                if code == -4 {
+                if code == -4 || code == -(SIGINT as i64) {
                     print("^C\n");
                 } else {
                     print("[exit ");

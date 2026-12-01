@@ -122,8 +122,12 @@ pub fn ps(buf: &mut [u8]) -> i64 {
     syscall3(SYS_PS, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }
 
-pub fn kill(pid: u64) -> i64 {
-    syscall3(SYS_KILL, pid, 0, 0)
+pub fn kill(pid: u64, sig: u64) -> i64 {
+    syscall3(SYS_KILL, pid, sig, 0)
+}
+
+pub fn signal(sig: u64, disposition: u64) -> i64 {
+    syscall3(SYS_SIGNAL, sig, disposition, 0)
 }
 
 pub fn mkdir(path: &str) -> i64 {

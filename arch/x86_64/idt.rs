@@ -431,11 +431,23 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     tf.rax = sched::ps_lines(out) as u64;
                 }
                 abi::SYS_KILL => {
-                    // SYS_KILL(pid)
-                    tf.rax = if sched::kill(tf.rdi as u32) {
+                    // SYS_KILL(pid, sig) — sig=0 означает SIGTERM
+                    let pid = tf.rdi as u32;
+                    let sig = if tf.rsi == 0 { crate::abi::SIGTERM } else { tf.rsi as u32 };
+                    tf.rax = if sched::send_signal(pid, sig) {
                         0
                     } else {
                         (-3i64) as u64 // -ESRCH
+                    };
+                }
+                abi::SYS_SIGNAL => {
+                    // SYS_SIGNAL(sig, disposition)
+                    let sig = tf.rdi as u32;
+                    let ignore = tf.rsi == crate::abi::SIG_IGN;
+                    tf.rax = if sched::set_signal_disposition(sig, ignore) {
+                        0
+                    } else {
+                        (-22i64) as u64 // -EINVAL
                     };
                 }
                 abi::SYS_EXIT => {
@@ -551,7 +563,8 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     "[PROC FAULT] PID={} exception=#{} err=0x{:x} RIP=0x{:016x} CR2=0x{:016x} -> killed\n",
                     pid, v, tf.err_code, tf.rip, cr2
                 );
-                sched::exit_current(-(v as i64));
+                // Любое исключение пользовательского режима — SIGSEGV.
+                sched::exit_current(-(crate::abi::SIGSEGV as i64));
             }
             crate::eprintk!(
                 "\n[KERNEL PANIC] CPU Exception #{} (err=0x{:x})\n  RIP=0x{:016x} RSP=0x{:016x} CR2=0x{:016x}\n  RAX=0x{:016x} RBX=0x{:016x} RCX=0x{:016x} RDX=0x{:016x}\nSystem halted.\n",
@@ -565,5 +578,10 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
             }
         }
         _ => {}
+    }
+
+    // Перед возвратом в user mode доставляем ожидающий сигнал.
+    if (tf.cs & 3) == 3 {
+        sched::deliver_pending_signal();
     }
 }

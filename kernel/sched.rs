@@ -37,6 +37,9 @@ pub struct TaskStruct {
     pub parent: u32,
     /// Задача заблокирована на чтении консоли (оболочка в приглашении).
     pub console_wait: bool,
+    /// Ожидающие сигналы и маска игнорируемых (бит = номер сигнала).
+    pub pending: u32,
+    pub ignored: u32,
 }
 
 unsafe impl Send for TaskStruct {}
@@ -58,6 +61,8 @@ impl TaskStruct {
             gid: 0,
             parent: 0,
             console_wait: false,
+            pending: 0,
+            ignored: 0,
         }
     }
 }
@@ -216,6 +221,8 @@ pub fn init() {
         gid: 0,
         parent: 0,
         console_wait: false,
+        pending: 0,
+        ignored: 0,
     };
     s.current = 0;
     s.enabled = true;
@@ -327,6 +334,8 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
                 gid: 0,
                 parent,
                 console_wait: false,
+                pending: 0,
+                ignored: 0,
             };
             Some(pid)
         } else {
@@ -406,6 +415,8 @@ pub fn spawn_user(
                 gid: 0,
                 parent,
                 console_wait: false,
+                pending: 0,
+                ignored: 0,
             };
             Some(pid)
         } else {
@@ -486,6 +497,8 @@ pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
                 gid,
                 parent,
                 console_wait: false,
+                pending: 0,
+                ignored: 0,
             };
             Some(pid)
         } else {
@@ -525,6 +538,64 @@ fn foreground_reads_console() -> bool {
             .iter()
             .any(|t| t.pid == pid && t.console_wait),
         None => false,
+    }
+}
+
+/// Отправляет сигнал задаче. SIGKILL игнорировать нельзя.
+pub fn send_signal(pid: u32, sig: u32) -> bool {
+    if sig == 0 || sig >= 32 {
+        return false;
+    }
+    let mut s = SCHED.lock();
+    let Some(task) = s.tasks.iter_mut().find(|t| t.pid == pid) else {
+        return false;
+    };
+    if !matches!(task.state, TaskState::Running | TaskState::Ready) {
+        return false;
+    }
+    task.pending |= 1 << sig;
+    true
+}
+
+/// Забирает один ожидающий сигнал, который не игнорируется.
+pub fn take_signal() -> Option<u32> {
+    let mut s = SCHED.lock();
+    let cur = s.current;
+    let task = &mut s.tasks[cur];
+    // SIGKILL не блокируется и не игнорируется.
+    if (task.pending & (1 << crate::abi::SIGKILL)) != 0 {
+        task.pending &= !(1 << crate::abi::SIGKILL);
+        return Some(crate::abi::SIGKILL);
+    }
+    let deliverable = task.pending & !task.ignored;
+    if deliverable == 0 {
+        return None;
+    }
+    let sig = deliverable.trailing_zeros();
+    task.pending &= !(1 << sig);
+    Some(sig)
+}
+
+/// Устанавливает диспозицию сигнала для текущей задачи.
+pub fn set_signal_disposition(sig: u32, ignore: bool) -> bool {
+    if sig == 0 || sig >= 32 || sig == crate::abi::SIGKILL {
+        return false;
+    }
+    let mut s = SCHED.lock();
+    let cur = s.current;
+    if ignore {
+        s.tasks[cur].ignored |= 1 << sig;
+    } else {
+        s.tasks[cur].ignored &= !(1 << sig);
+    }
+    true
+}
+
+/// Если у задачи есть необработанный сигнал — завершает её.
+pub fn deliver_pending_signal() {
+    if let Some(sig) = take_signal() {
+        crate::printk!("[signal] PID {} terminated by signal {}\n", current_pid(), sig);
+        exit_current(-(sig as i64));
     }
 }
 
@@ -609,6 +680,7 @@ pub fn wait_for_quiet(pid: u32) -> Option<i64> {
             Some((TaskState::Dead, code)) | Some((TaskState::Zombie, code)) => break code,
             Some(_) => {}
         }
+        deliver_pending_signal();
         unsafe {
             io::sti();
             io::hlt();
@@ -642,6 +714,7 @@ pub fn wait_for(pid: u32) -> Option<i64> {
         (s.fg_push(pid), INTERRUPT_GEN.load(Ordering::SeqCst))
     };
 
+    let mut interrupts = 0u32;
     let code = loop {
         let now = INTERRUPT_GEN.load(Ordering::SeqCst);
         if now != gen {
@@ -651,8 +724,15 @@ pub fn wait_for(pid: u32) -> Option<i64> {
                 s.fg_top()
             };
             if target == Some(pid) {
-                kill(pid);
-                crate::printk!("[int] PID {} interrupted (Ctrl+C)\n", pid);
+                // Первый Ctrl+C — SIGINT (программа может его игнорировать),
+                // второй — SIGKILL: иначе зависшую программу не остановить.
+                interrupts += 1;
+                let sig = if interrupts == 1 {
+                    crate::abi::SIGINT
+                } else {
+                    crate::abi::SIGKILL
+                };
+                send_signal(pid, sig);
             }
         }
 
@@ -675,6 +755,7 @@ pub fn wait_for(pid: u32) -> Option<i64> {
             Some((TaskState::Dead, code)) | Some((TaskState::Zombie, code)) => break code,
             Some(_) => {}
         }
+        deliver_pending_signal();
         unsafe {
             io::sti();
             io::hlt();
