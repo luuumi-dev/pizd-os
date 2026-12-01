@@ -1,0 +1,63 @@
+#![no_std]
+#![allow(dead_code)]
+
+use core::panic::PanicInfo;
+
+pub mod sysconf {
+    include!("build/sysconf_gen.rs");
+}
+
+pub mod arch {
+    pub mod x86_64 {
+        pub mod gdt;
+        pub mod idt;
+        pub mod io;
+        pub mod pic;
+        pub mod pit;
+    }
+}
+
+pub mod drivers {
+    pub mod keyboard;
+    pub mod pci;
+    pub mod virtio_blk;
+    pub mod serial;
+    pub mod tty;
+    pub mod vga;
+}
+
+pub mod fs {
+    pub mod diskfs;
+    pub mod ramfs;
+    pub mod vfs;
+}
+
+pub mod init {
+    pub mod main;
+    pub mod shell;
+}
+
+pub mod kernel {
+    pub mod elf;
+    pub mod printk;
+    pub mod sched;
+    pub mod sync;
+}
+
+pub mod mm {
+    pub mod kmalloc;
+    pub mod mem;
+    pub mod pmm;
+    pub mod vmm;
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    eprintk!("\n[KERNEL PANIC] {}\n", info);
+    loop {
+        unsafe {
+            arch::x86_64::io::cli();
+            arch::x86_64::io::hlt();
+        }
+    }
+}

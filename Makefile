@@ -1,0 +1,65 @@
+BUILD := build
+
+.PHONY: all kernel-only test test-qemu sysconf run run-gui clean
+
+all: sysconf $(BUILD)/sysconf_gen.rs kernel-only
+
+kernel-only: $(BUILD)/os.elf
+
+sysconf: $(BUILD)/sysconf
+
+$(BUILD)/sysconf: tools/sysconf.rs | $(BUILD)
+	rustc --edition 2021 -O tools/sysconf.rs -o $@
+
+$(BUILD)/sysconf_gen.rs: system.toml $(BUILD)/sysconf | $(BUILD)
+	./$(BUILD)/sysconf gen-artifact
+
+test: | $(BUILD)
+	rustc --edition 2021 --test tests/host_tests.rs -o $(BUILD)/host_tests
+	./$(BUILD)/host_tests
+	rustc --edition 2021 --test tools/sysconf.rs -o $(BUILD)/sysconf_tests
+	./$(BUILD)/sysconf_tests
+	rustc --edition 2021 --test tests/memory_regression.rs -o $(BUILD)/memory_tests
+	./$(BUILD)/memory_tests --test-threads=1
+	rustc --edition 2021 --test tests/block_driver.rs -o $(BUILD)/block_tests
+	./$(BUILD)/block_tests
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/boot.o: arch/x86_64/boot.asm | $(BUILD)
+	nasm -f elf64 $< -o $@
+
+$(BUILD)/isr.o: arch/x86_64/isr.asm | $(BUILD)
+	nasm -f elf64 $< -o $@
+
+$(BUILD)/libhello.a: user/hello.rs Makefile | $(BUILD)
+	rustc --edition 2021 --crate-type=staticlib -O \
+		-C panic=abort -C no-redzone=yes -C relocation-model=static \
+		user/hello.rs -o $@
+
+$(BUILD)/hello.elf: $(BUILD)/libhello.a
+	ld -m elf_x86_64 -Ttext=0x40001000 -nostdlib --gc-sections -e _start $< -o $@
+
+$(BUILD)/libkernel.a: lib.rs Makefile $(BUILD)/sysconf_gen.rs $(BUILD)/hello.elf $(shell find arch drivers fs init kernel mm -name '*.rs') | $(BUILD)
+	rustc --edition 2021 --crate-type=staticlib -O \
+		-C panic=abort -C no-redzone=yes -C relocation-model=static -C code-model=kernel \
+		lib.rs -o $@
+
+$(BUILD)/kernel64.elf: $(BUILD)/boot.o $(BUILD)/isr.o $(BUILD)/libkernel.a linker.ld
+	ld -m elf_x86_64 -T linker.ld -nostdlib --gc-sections $(BUILD)/boot.o $(BUILD)/isr.o $(BUILD)/libkernel.a -o $@
+
+$(BUILD)/os.elf: $(BUILD)/kernel64.elf
+	objcopy -O elf32-i386 $< $@
+
+run: all
+	qemu-system-x86_64 -kernel $(BUILD)/os.elf -nographic -m 64M
+
+run-gui: all
+	qemu-system-x86_64 -kernel $(BUILD)/os.elf -serial stdio -m 64M
+
+clean:
+	rm -rf $(BUILD)
+
+test-qemu: all
+	python3 tests/qemu_smoke.py

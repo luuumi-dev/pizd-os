@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Exercise the actual kernel using disposable disks; never opens host disks."""
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import tempfile
+import time
+
+
+PROMPT = b'rustos> '
+
+
+class VM:
+    def __init__(self, label, disk=None, readonly=False):
+        args = ['qemu-system-x86_64', '-kernel', 'build/os.elf', '-m', '64M',
+                '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot']
+        if disk:
+            args += ['-drive', f'file={disk},format=raw,if=none,id=testdisk,cache=directsync' +
+                     (',readonly=on' if readonly else ''),
+                     '-device', 'virtio-blk-pci,drive=testdisk,disable-modern=on']
+        self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT)
+        self.log = Path(f'build/qemu-{label}.log').open('wb')
+        self.pending = b''
+
+    def until(self, marker, timeout=15):
+        deadline = time.monotonic() + timeout
+        while marker not in self.pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f'QEMU timeout waiting for {marker!r}: {self.pending[-2000:]!r}')
+            if select.select([self.process.stdout], [], [], remaining)[0]:
+                data = os.read(self.process.stdout.fileno(), 65536)
+                if not data:
+                    raise AssertionError(f'QEMU exited early: {self.pending[-2000:]!r}')
+                self.pending += data
+                self.log.write(data)
+                self.log.flush()
+                assert b'[KERNEL PANIC]' not in self.pending, self.pending[-2000:]
+        end = self.pending.index(marker) + len(marker)
+        result, self.pending = self.pending[:end], self.pending[end:]
+        return result
+
+    def boot(self):
+        result = self.until(PROMPT)
+        assert b'selftest PASS' in result, result
+        return result
+
+    def command(self, cmd):
+        self.process.stdin.write(cmd.encode() + b'\n')
+        self.process.stdin.flush()
+        return self.until(PROMPT)
+
+    def write_file(self, path, lines):
+        """Drive the interactive 'write' editor: header prompt, body lines, '.' to save."""
+        self.process.stdin.write(f'write {path}\n'.encode())
+        self.process.stdin.flush()
+        self.until(b'> ')
+        for line in lines:
+            self.process.stdin.write(line.encode() + b'\n')
+        self.process.stdin.write(b'.\n')
+        self.process.stdin.flush()
+        return self.until(PROMPT)
+
+    def close(self):
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.log.close()
+
+
+def memory_stats(output):
+    pmm = re.search(rb'PMM:.*free (\d+) KB', output)
+    heap = re.search(rb'Heap: used (\d+) B', output)
+    assert pmm and heap, output
+    return pmm[1], heap[1]
+
+
+def main():
+    vm = VM('kernel')
+    try:
+        assert b'continuing without disk' in vm.boot()
+        before = memory_stats(vm.command('free'))
+        for _ in range(10):
+            out = vm.command('run hello.elf')
+            assert b'hello from Rust Ring 3!' in out and b'exited (code=0)' in out, out
+        out = vm.command('ring3test')
+        assert b'exited (code=-14)' in out and b'[PROC FAULT]' in out, out
+        assert b'kernel survived' in out, out
+        out = vm.command('preempt')
+        assert b'PASS (timer preemption)' in out, out
+        assert memory_stats(vm.command('free')) == before
+        assert b'not initialized' in vm.command('blkread 0')
+        print('PASS: boot, 10 ELF launches, EFAULT, user fault isolation, memory reclamation, absent disk')
+    finally:
+        vm.close()
+
+    with tempfile.TemporaryDirectory(prefix='qemu-disk-', dir='build') as temp:
+        disk = Path(temp) / 'test.raw'
+        original = b'host-seeded-sector'.ljust(512, b'\0')
+        with disk.open('wb') as f:
+            f.truncate(1024 * 1024)
+            f.seek(512)
+            f.write(original)
+        vm = VM('disk-write', disk)
+        try:
+            assert b'virtio-blk: ready (2048 sectors)' in vm.boot()
+            assert original.hex().encode() in vm.command('blkread 1')
+            assert b'wrote sector 1' in vm.command('blkwrite 1 persistent-from-rust')
+            assert b'sector out of range' in vm.command('blkread 2048')
+            assert b'sector out of range' in vm.command('blkwrite 2048 invalid')
+        finally:
+            vm.close()
+        expected = b'persistent-from-rust'.ljust(512, b'\0')
+        data = disk.read_bytes()
+        assert data[512:1024] == expected
+        assert data[:512] == bytes(512) and data[1024:] == bytes(len(data)-1024)
+        vm = VM('disk-reboot', disk, readonly=True)
+        try:
+            assert b'virtio-blk: ready' in vm.boot()
+            assert expected.hex().encode() in vm.command('blkread 1')
+            out = vm.command('blkwrite 1 must-not-write')
+            assert b'read-only' in out, out
+        finally:
+            vm.close()
+        assert disk.read_bytes() == data
+        print('PASS: VirtIO read/write, bounds, persistence across reboot, read-only disk, adjacent sectors intact')
+
+    filesystem_test()
+
+
+def filesystem_test():
+    with tempfile.TemporaryDirectory(prefix='qemu-fs-', dir='build') as temp:
+        disk = Path(temp) / 'fs.raw'
+        with disk.open('wb') as f:
+            f.truncate(2 * 1024 * 1024)
+
+        vm = VM('fs-format', disk)
+        try:
+            out = vm.boot()
+            assert b'not mounted: no RUSTFS superblock' in out, out
+            assert b'RUSTFS created' in vm.command('mkfs')
+            assert b'0 files' in vm.command('df')
+            assert b'saved /mnt/note (16 bytes)' in vm.write_file('/mnt/note', ['hello from disk'])
+            assert b'hello from disk' in vm.command('cat /mnt/note')
+            assert b'installed hello.elf -> /mnt/hello.elf' in vm.command('install hello.elf /mnt/hello.elf')
+            out = vm.command('ls /mnt')
+            assert b'note' in out and b'hello.elf' in out, out
+            out = vm.command('run /mnt/hello.elf')
+            assert b'hello from Rust Ring 3!' in out and b'exited (code=0)' in out, out
+            # Destructive format must refuse while files exist.
+            assert b'rerun' in vm.command('mkfs')
+            assert b'hello.elf' in vm.command('ls /mnt')
+        finally:
+            vm.close()
+
+        # Reboot: same image, data must survive.
+        vm = VM('fs-reboot', disk)
+        try:
+            out = vm.boot()
+            assert b'mounted at /mnt' in out, out
+            assert b'hello from disk' in vm.command('cat /mnt/note')
+            out = vm.command('run /mnt/hello.elf')
+            assert b'hello from Rust Ring 3!' in out, out
+            assert b'removed /mnt/note' in vm.command('rm /mnt/note')
+            assert b'not found' in vm.command('cat /mnt/note')
+            assert b'not found' in vm.command('cat /mnt/absent')
+            out = vm.command('ls /mnt')
+            assert b'hello.elf' in out and b'note' not in out, out
+        finally:
+            vm.close()
+
+        # Third boot: deletion persisted too.
+        vm = VM('fs-after-rm', disk)
+        try:
+            assert b'mounted at /mnt' in vm.boot()
+            assert b'not found' in vm.command('cat /mnt/note')
+            assert b'hello.elf' in vm.command('ls /mnt')
+        finally:
+            vm.close()
+        print('PASS: RUSTFS mkfs, write, cat, install, run-from-disk, mkfs guard, rm, persistence across 3 boots')
+
+
+if __name__ == '__main__':
+    main()

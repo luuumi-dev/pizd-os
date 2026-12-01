@@ -1,0 +1,24 @@
+# Единый декларативный источник истины ОС (ADR-0005)
+schema_version = 1
+
+[platform]
+arch = "x86_64"
+target = "qemu-x86_64"
+
+[kernel]
+hostname = "rustos"
+tick_hz = 100
+nx_enforce = true
+log_timestamps = true
+
+[console]
+vga_fg = 15
+vga_bg = 0
+serial_baud = 38400
+
+[memory]
+heap_kb = 512
+pmm_max_mb = 128
+
+[boot]
+timeout_sec = 3

@@ -1,0 +1,541 @@
+use crate::arch::x86_64::{io::reboot_8042, pit};
+use crate::drivers::{tty, vga};
+use crate::fs::diskfs;
+use crate::fs::ramfs::{self, FileKind};
+
+/// Путь `/mnt/<name>` адресует файл на постоянном диске, всё остальное — RamFS.
+fn disk_name(path: &str) -> Option<&str> {
+    path.strip_prefix("/mnt/").filter(|n| !n.is_empty() && !n.contains('/'))
+}
+
+fn read_path(path: &str, buf: &mut [u8]) -> Result<(usize, FileKind), &'static str> {
+    match disk_name(path) {
+        Some(name) => diskfs::read_file(name, buf),
+        None => ramfs::read_into(path, buf).ok_or("not found"),
+    }
+}
+
+fn print_fs_error(prefix: &str, path: &str, e: &str) {
+    crate::printk!("{}: {}: {}\n", prefix, path, e);
+}
+use crate::kernel::sched;
+use crate::mm::{kmalloc, pmm};
+
+fn cmd_write(name: &str) {
+    if name.is_empty() {
+        crate::printk!("usage: write <filename>\n");
+        return;
+    }
+    crate::printk!("Enter text ('.' on its own line to save, Ctrl+C to cancel):\n");
+    let mut doc = [0u8; 2048];
+    let mut total = 0usize;
+    let mut line_buf = [0u8; tty::LINE_MAX];
+    loop {
+        let Some(line) = tty::read_line("> ", &mut line_buf) else {
+            crate::printk!("cancelled\n");
+            return;
+        };
+        if line == "." {
+            break;
+        }
+        let b = line.as_bytes();
+        if total + b.len() + 1 > doc.len() {
+            crate::printk!("file buffer full (2048B)\n");
+            break;
+        }
+        doc[total..total + b.len()].copy_from_slice(b);
+        total += b.len();
+        doc[total] = b'\n';
+        total += 1;
+    }
+    let saved = match disk_name(name) {
+        Some(n) => diskfs::write_file(n, FileKind::Text, &doc[..total]),
+        None => {
+            if ramfs::write_file(name, &doc[..total], FileKind::Text) {
+                Ok(())
+            } else {
+                Err("ramfs write failed")
+            }
+        }
+    };
+    match saved {
+        Ok(()) => crate::printk!("saved {} ({} bytes)\n", name, total),
+        Err(e) => print_fs_error("write", name, e),
+    }
+}
+
+fn cmd_ring3test() {
+    use crate::arch::x86_64::io::hlt;
+    use crate::mm::{pmm, vmm};
+
+    const CODE_VA: u64 = 0x4000_0000;
+    const STACK_VA: u64 = 0x4000_2000;
+
+    // 1) Process A: valid SYS_WRITE + invalid SYS_WRITE(0x100000) -> exits with RAX (-14 = EFAULT)
+    let Some(pml4_a) = vmm::create_user_pml4() else {
+        crate::printk!("ring3test: out of memory (pml4_a)\n");
+        return;
+    };
+    let code_a = pmm::alloc_frame().unwrap();
+    let stack_a = pmm::alloc_frame().unwrap();
+    vmm::map_page_in(pml4_a, CODE_VA, code_a, vmm::PAGE_USER | vmm::PAGE_WRITABLE).unwrap();
+    vmm::map_page_in(pml4_a, STACK_VA, stack_a, vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE).unwrap();
+
+    let prog_a: [u8; 49] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1 (SYS_WRITE)
+        0xBF, 0x01, 0x00, 0x00, 0x00,             // mov edi, 1
+        0xBE, 0x80, 0x00, 0x00, 0x40,             // mov esi, 0x40000080
+        0xBA, 0x1A, 0x00, 0x00, 0x00,             // mov edx, 26
+        0xCD, 0x80,                               // int 0x80
+        0xB8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1 (SYS_WRITE)
+        0xBF, 0x01, 0x00, 0x00, 0x00,             // mov edi, 1
+        0xBE, 0x00, 0x00, 0x10, 0x00,             // mov esi, 0x100000 (kernel addr!)
+        0xBA, 0x08, 0x00, 0x00, 0x00,             // mov edx, 8
+        0xCD, 0x80,                               // int 0x80 -> RAX = -14
+        0x48, 0x89, 0xC7,                         // mov rdi, rax
+        0xB8, 0x3C,                               // mov eax, 60 (SYS_EXIT) (split below)
+    ];
+    unsafe {
+        let p = code_a as *mut u8;
+        core::ptr::copy_nonoverlapping(prog_a.as_ptr(), p, prog_a.len());
+        p.add(49).write(0x00);
+        p.add(50).write(0x00);
+        p.add(51).write(0x00);
+        p.add(52).write(0xCD);
+        p.add(53).write(0x80);
+        let msg = b"[ring3] hello via syscall\n";
+        core::ptr::copy_nonoverlapping(msg.as_ptr(), p.add(0x80), msg.len());
+    }
+
+    let pid_a = sched::spawn_user("ring3_ok", pml4_a, CODE_VA, STACK_VA + 4096).unwrap();
+    while sched::is_pid_alive(pid_a) {
+        unsafe { hlt(); }
+    }
+
+    // 2) Process B: attempts direct read from kernel memory [0x100000] -> #PF killed
+    let pml4_b = vmm::create_user_pml4().unwrap();
+    let code_b = pmm::alloc_frame().unwrap();
+    let stack_b = pmm::alloc_frame().unwrap();
+    vmm::map_page_in(pml4_b, CODE_VA, code_b, vmm::PAGE_USER | vmm::PAGE_WRITABLE).unwrap();
+    vmm::map_page_in(pml4_b, STACK_VA, stack_b, vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE).unwrap();
+
+    let prog_b: [u8; 7] = [
+        0x8B, 0x04, 0x25, 0x00, 0x00, 0x10, 0x00, // mov eax, [0x100000]
+    ];
+    unsafe {
+        core::ptr::copy_nonoverlapping(prog_b.as_ptr(), code_b as *mut u8, prog_b.len());
+    }
+
+    let pid_b = sched::spawn_user("ring3_fault", pml4_b, CODE_VA, STACK_VA + 4096).unwrap();
+    while sched::is_pid_alive(pid_b) {
+        unsafe { hlt(); }
+    }
+    sched::reap_dead();
+    crate::printk!("ring3test: kernel survived both Ring 3 tests!\n");
+}
+
+fn cmd_run(name: &str) {
+    use crate::arch::x86_64::io::hlt;
+    use crate::kernel::elf;
+
+    if name.is_empty() {
+        crate::printk!("usage: run <elf_file>\n");
+        return;
+    }
+    let buf_ptr = crate::mm::kmalloc::kmalloc(32768);
+    if buf_ptr.is_null() {
+        crate::printk!("run: out of heap\n");
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 32768) };
+    let res = read_path(name, slice);
+    let loaded = match res {
+        Ok((n, FileKind::Binary)) => elf::load_elf64(&slice[..n]),
+        Ok((_, FileKind::Text)) => {
+            crate::mm::kmalloc::kfree(buf_ptr);
+            crate::printk!("run: {} is not a binary\n", name);
+            return;
+        }
+        Err(e) => {
+            crate::mm::kmalloc::kfree(buf_ptr);
+            print_fs_error("run", name, e);
+            return;
+        }
+    };
+    crate::mm::kmalloc::kfree(buf_ptr);
+
+    match loaded {
+        Ok(img) => {
+            if let Some(pid) = sched::spawn_user("elf64", img.pml4_phys, img.entry_rip, img.user_rsp) {
+                while sched::is_pid_alive(pid) {
+                    unsafe { hlt(); }
+                }
+                sched::reap_dead();
+            } else {
+                crate::mm::vmm::destroy_user_pml4(img.pml4_phys);
+                crate::printk!("run: scheduler full\n");
+            }
+        }
+        Err(e) => {
+            crate::printk!("run: ELF load error: {:?}\n", e);
+        }
+    }
+}
+
+// Raw-sector diagnostics; writes are explicit and replace the entire sector.
+fn cmd_block(args: &str, write: bool) {
+    let (sector, text) = args.trim().split_once(' ').unwrap_or((args.trim(), ""));
+    let Ok(sector) = sector.parse::<u64>() else {
+        crate::printk!("block: expected a decimal sector number\n");
+        return;
+    };
+    let mut buf = [0u8; 512];
+    if write {
+        if text.is_empty() || text.len() > buf.len() {
+            crate::printk!("block: supply 1..=512 bytes of text\n");
+            return;
+        }
+        buf[..text.len()].copy_from_slice(text.as_bytes());
+        match crate::drivers::virtio_blk::write_sector(sector, &buf)
+            .and_then(|_| crate::drivers::virtio_blk::flush()) {
+            Ok(()) => crate::printk!("block: wrote sector {}\n", sector),
+            Err(e) => crate::printk!("block: {}\n", e),
+        }
+    } else {
+        match crate::drivers::virtio_blk::read_sector(sector, &mut buf) {
+            Ok(()) => {
+                crate::printk!("block: sector {}:", sector);
+                for b in &buf { crate::printk!("{:02x}", b); }
+                crate::printk!("\n");
+            }
+            Err(e) => crate::printk!("block: {}\n", e),
+        }
+    }
+}
+
+fn cmd_ls(arg: &str) {
+    if arg.is_empty() {
+        ramfs::list_files();
+        return;
+    }
+    if arg == "/mnt" || arg == "/mnt/" {
+        if !diskfs::is_mounted() {
+            crate::printk!("ls: /mnt: not mounted (use 'mount' or 'mkfs')\n");
+            return;
+        }
+        let mut entries = [diskfs::Entry::empty(); 32];
+        let n = diskfs::list(&mut entries);
+        if n == 0 {
+            crate::printk!("/mnt: empty\n");
+            return;
+        }
+        for e in entries.iter().take(n) {
+            let kind = match e.kind {
+                FileKind::Text => "text",
+                FileKind::Binary => "bin ",
+            };
+            crate::printk!("  {:<32} {:>7} B  {}\n", e.name_str(), e.size, kind);
+        }
+        return;
+    }
+    crate::printk!("ls: {}: no such mount point\n", arg);
+}
+
+fn cmd_mkfs(force: bool) {
+    if !crate::drivers::virtio_blk::is_ready() {
+        crate::printk!("mkfs: no block device\n");
+        return;
+    }
+    if let Some(info) = diskfs::info() {
+        if info.files > 0 && !force {
+            crate::printk!(
+                "mkfs: /mnt holds {} file(s); rerun 'mkfs --force' to destroy them\n",
+                info.files
+            );
+            return;
+        }
+    }
+    match diskfs::format() {
+        Ok(info) => crate::printk!(
+            "mkfs: RUSTFS created ({} blocks, {} B each)\n",
+            info.total_blocks,
+            diskfs::BLOCK_SIZE
+        ),
+        Err(e) => crate::printk!("mkfs: {}\n", e),
+    }
+}
+
+fn cmd_mount() {
+    match diskfs::mount() {
+        Ok(info) => crate::printk!(
+            "mounted /mnt: RUSTFS, {} blocks, {} used, {} free, {} files\n",
+            info.total_blocks,
+            info.used_blocks,
+            info.total_blocks - info.used_blocks,
+            info.files
+        ),
+        Err(e) => crate::printk!("mount: {}\n", e),
+    }
+}
+
+fn cmd_df() {
+    match diskfs::info() {
+        Some(info) => crate::printk!(
+            "/mnt  RUSTFS  {} blocks total, {} used, {} free, {} files\n",
+            info.total_blocks,
+            info.used_blocks,
+            info.total_blocks - info.used_blocks,
+            info.files
+        ),
+        None => crate::printk!("/mnt: not mounted\n"),
+    }
+}
+
+fn cmd_install(args: &str) {
+    let mut it = args.split_whitespace();
+    let (Some(src), Some(dst)) = (it.next(), it.next()) else {
+        crate::printk!("usage: install <ramfs-file> /mnt/<name>\n");
+        return;
+    };
+    let Some(dst_name) = disk_name(dst) else {
+        crate::printk!("install: destination must be /mnt/<name>\n");
+        return;
+    };
+    let buf_ptr = kmalloc::kmalloc(32768);
+    if buf_ptr.is_null() {
+        crate::printk!("install: out of heap\n");
+        return;
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 32768) };
+    match ramfs::read_into(src, buf) {
+        Some((n, kind)) => {
+            let res = diskfs::write_file(dst_name, kind, &buf[..n]);
+            kmalloc::kfree(buf_ptr);
+            match res {
+                Ok(()) => crate::printk!("installed {} -> {} ({} bytes)\n", src, dst, n),
+                Err(e) => print_fs_error("install", dst, e),
+            }
+        }
+        None => {
+            kmalloc::kfree(buf_ptr);
+            crate::printk!("install: {}: not found in ramfs\n", src);
+        }
+    }
+}
+
+fn cmd_preempt() {
+    use crate::arch::x86_64::io::hlt;
+    use crate::mm::{pmm, vmm};
+
+    const CODE_VA: u64 = 0x4000_0000;
+    const STACK_VA: u64 = 0x4000_2000;
+
+    // `jmp $` — задача никогда не отдаёт управление добровольно, только по таймеру.
+    const SPIN: [u8; 2] = [0xEB, 0xFE];
+
+    let mut pids = [0u32; 2];
+    for slot in 0..2 {
+        let Some(pml4) = vmm::create_user_pml4() else {
+            crate::printk!("preempt: out of memory\n");
+            return;
+        };
+        let (Some(code), Some(stack)) = (pmm::alloc_frame(), pmm::alloc_frame()) else {
+            vmm::destroy_user_pml4(pml4);
+            crate::printk!("preempt: out of memory\n");
+            return;
+        };
+        vmm::map_page_in(pml4, CODE_VA, code, vmm::PAGE_USER | vmm::PAGE_WRITABLE).unwrap();
+        vmm::map_page_in(
+            pml4,
+            STACK_VA,
+            stack,
+            vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE,
+        )
+        .unwrap();
+        unsafe {
+            core::ptr::write_bytes(code as *mut u8, 0x90, 4096);
+            core::ptr::copy_nonoverlapping(SPIN.as_ptr(), code as *mut u8, SPIN.len());
+        }
+        match sched::spawn_user("spin", pml4, CODE_VA, STACK_VA + 4096) {
+            Some(pid) => pids[slot] = pid,
+            None => {
+                vmm::destroy_user_pml4(pml4);
+                crate::printk!("preempt: scheduler full\n");
+                return;
+            }
+        }
+    }
+
+    crate::printk!(
+        "preempt: PIDs {} and {} spin without yielding; waiting 60 ticks...\n",
+        pids[0],
+        pids[1]
+    );
+    let start = pit::jiffies();
+    while pit::jiffies() - start < 60 {
+        unsafe { hlt(); }
+    }
+
+    sched::ps_dump();
+    let a = sched::ticks_of(pids[0]).unwrap_or(0);
+    let b = sched::ticks_of(pids[1]).unwrap_or(0);
+    let both = a > 0 && b > 0;
+    crate::printk!(
+        "preempt: ticks pid{}={} pid{}={} -> {}\n",
+        pids[0],
+        a,
+        pids[1],
+        b,
+        if both {
+            "PASS (timer preemption)"
+        } else {
+            "FAIL (one task was starved)"
+        }
+    );
+
+    for pid in pids {
+        sched::kill(pid);
+    }
+    sched::reap_dead();
+    crate::printk!("preempt: stopped both tasks, resources reclaimed\n");
+}
+
+fn exec_cmd(line: &str) {
+    let cmd = line.trim();
+    if cmd.is_empty() {
+        return;
+    }
+    if cmd == "help" {
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, run <elf>, install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
+    } else if cmd == "pci" {
+        crate::drivers::pci::dump_devices();
+    } else if let Some(args) = cmd.strip_prefix("blkread ") {
+        cmd_block(args, false);
+    } else if let Some(args) = cmd.strip_prefix("blkwrite ") {
+        cmd_block(args, true);
+    } else if let Some(name) = cmd.strip_prefix("run ") {
+        cmd_run(name.trim());
+    } else if cmd == "mkfs" {
+        cmd_mkfs(false);
+    } else if cmd == "mkfs --force" {
+        cmd_mkfs(true);
+    } else if cmd == "mount" {
+        cmd_mount();
+    } else if cmd == "df" {
+        cmd_df();
+    } else if let Some(args) = cmd.strip_prefix("install ") {
+        cmd_install(args.trim());
+    } else if cmd == "ls" {
+        cmd_ls("");
+    } else if let Some(path) = cmd.strip_prefix("ls ") {
+        cmd_ls(path.trim());
+    } else if let Some(path) = cmd.strip_prefix("cat ") {
+        let path = path.trim();
+        let mut buf = [0u8; 2048];
+        match read_path(path, &mut buf) {
+            Ok((n, _)) => {
+                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                    crate::printk!("{}", s);
+                    if !s.ends_with('\n') {
+                        crate::printk!("\n");
+                    }
+                } else {
+                    crate::printk!("cat: {}: not valid UTF-8 (binary file)\n", path);
+                }
+            }
+            Err(e) => print_fs_error("cat", path, e),
+        }
+    } else if let Some(name) = cmd.strip_prefix("write ") {
+        cmd_write(name.trim());
+    } else if let Some(path) = cmd.strip_prefix("rm ") {
+        let path = path.trim();
+        match disk_name(path) {
+            Some(name) => match diskfs::remove_file(name) {
+                Ok(()) => crate::printk!("removed {}\n", path),
+                Err(e) => print_fs_error("rm", path, e),
+            },
+            None => {
+                if !ramfs::remove_file(path) {
+                    crate::printk!("rm: {}: not found\n", path);
+                }
+            }
+        }
+    } else if cmd == "ps" {
+        sched::ps_dump();
+    } else if cmd == "free" {
+        let (total_kb, free_kb) = pmm::stats();
+        let (h_used, h_free) = kmalloc::stats();
+        crate::printk!(
+            "PMM:  total {} KB, free {} KB, used {} KB\nHeap: used {} B, free {} B\n",
+            total_kb,
+            free_kb,
+            total_kb - free_kb,
+            h_used,
+            h_free
+        );
+    } else if cmd == "uptime" {
+        let j = pit::jiffies();
+        crate::printk!("{}.{:02}s ({} jiffies)\n", j / pit::HZ, (j % pit::HZ) * 100 / pit::HZ, j);
+    } else if cmd == "syscall" {
+        let msg = b"[syscall int 0x80] sys_write from task\n";
+        let mut pid: u64 = 0;
+        unsafe {
+            core::arch::asm!(
+                "int 0x80",
+                in("rax") 1u64,
+                in("rdi") 1u64,
+                in("rsi") msg.as_ptr() as u64,
+                in("rdx") msg.len() as u64,
+                lateout("rax") _,
+            );
+            core::arch::asm!(
+                "int 0x80",
+                in("rax") 39u64,
+                lateout("rax") pid,
+            );
+        }
+        crate::printk!("[syscall int 0x80] sys_getpid() -> {}\n", pid);
+    } else if cmd == "panic" {
+        unsafe { core::arch::asm!("ud2"); }
+    } else if cmd == "ring3test" {
+        cmd_ring3test();
+    } else if cmd == "preempt" {
+        cmd_preempt();
+    } else if cmd == "sysinfo" {
+        crate::printk!(
+            "generation={} hash=0x{:016x} host={} tick_hz={} heap_kb={} vga=({},{})\n",
+            crate::sysconf::GENERATION_ID,
+            crate::sysconf::CONFIG_HASH,
+            crate::sysconf::HOSTNAME,
+            crate::sysconf::TICK_HZ,
+            crate::sysconf::HEAP_KB,
+            crate::sysconf::VGA_FG,
+            crate::sysconf::VGA_BG
+        );
+    } else if cmd == "clear" {
+        vga::clear();
+    } else if cmd == "reboot" {
+        crate::printk!("rebooting via 8042...\n");
+        unsafe { reboot_8042(); }
+    } else {
+        crate::printk!("sh: {}: unknown command\n", cmd);
+    }
+}
+
+pub fn run_init_shell() -> ! {
+    crate::pr_info!("init[1]: starting Stage-1 kernel shell (TTY + RamFS)");
+    let mut buf = [0u8; tty::LINE_MAX];
+    let mut prompt_buf = [0u8; 32];
+    let hb = crate::sysconf::HOSTNAME.as_bytes();
+    let plen = hb.len().min(24);
+    prompt_buf[..plen].copy_from_slice(&hb[..plen]);
+    prompt_buf[plen] = b'>';
+    prompt_buf[plen + 1] = b' ';
+    let prompt = core::str::from_utf8(&prompt_buf[..plen + 2]).unwrap_or("os> ");
+    loop {
+        if let Some(line) = tty::read_line(prompt, &mut buf) {
+            exec_cmd(line);
+        }
+    }
+}

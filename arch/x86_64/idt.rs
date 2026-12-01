@@ -1,0 +1,183 @@
+use crate::arch::x86_64::{io::read_cr2, pic, pit};
+use crate::drivers::keyboard;
+use crate::kernel::sched;
+
+#[repr(C, packed)]
+#[derive(Copy, Clone)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+impl IdtEntry {
+    const fn empty() -> Self {
+        Self {
+            offset_low: 0,
+            selector: 0,
+            ist: 0,
+            type_attr: 0,
+            offset_mid: 0,
+            offset_high: 0,
+            zero: 0,
+        }
+    }
+
+    fn set(&mut self, handler: u64, type_attr: u8) {
+        self.offset_low = (handler & 0xFFFF) as u16;
+        self.selector = 0x08; // 64-bit kernel CS
+        self.ist = 0;
+        self.type_attr = type_attr;
+        self.offset_mid = ((handler >> 16) & 0xFFFF) as u16;
+        self.offset_high = ((handler >> 32) & 0xFFFF_FFFF) as u32;
+        self.zero = 0;
+    }
+}
+
+#[repr(C, packed)]
+struct IdtPtr {
+    limit: u16,
+    base: u64,
+}
+
+#[repr(C)]
+pub struct TrapFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub err_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+static mut IDT: [IdtEntry; 256] = [IdtEntry::empty(); 256];
+
+extern "C" {
+    fn load_idt_asm(ptr: *const IdtPtr);
+    fn isr0(); fn isr1(); fn isr2(); fn isr3(); fn isr4(); fn isr5(); fn isr6(); fn isr7();
+    fn isr8(); fn isr9(); fn isr10(); fn isr11(); fn isr12(); fn isr13(); fn isr14(); fn isr15();
+    fn isr16(); fn isr17(); fn isr18(); fn isr19(); fn isr20(); fn isr21();
+    fn isr32(); fn isr33(); fn isr128();
+}
+
+pub fn init() {
+    unsafe {
+        let stubs: [unsafe extern "C" fn(); 22] = [
+            isr0, isr1, isr2, isr3, isr4, isr5, isr6, isr7,
+            isr8, isr9, isr10, isr11, isr12, isr13, isr14, isr15,
+            isr16, isr17, isr18, isr19, isr20, isr21,
+        ];
+        for (i, &f) in stubs.iter().enumerate() {
+            IDT[i].set(f as *const () as u64, 0x8E);
+        }
+        IDT[32].set(isr32 as *const () as u64, 0x8E);
+        IDT[33].set(isr33 as *const () as u64, 0x8E);
+        IDT[128].set(isr128 as *const () as u64, 0xEE); // DPL=3 for int 0x80
+
+        let ptr = IdtPtr {
+            limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+            base: (&raw const IDT) as u64,
+        };
+        load_idt_asm(&ptr);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
+    match tf.vector {
+        32 => {
+            pit::tick();
+            pic::send_eoi(0);
+            sched::on_timer_tick();
+        }
+        33 => {
+            keyboard::handle_irq();
+            pic::send_eoi(1);
+        }
+        128 => {
+            let from_user = (tf.cs & 3) == 3;
+            match tf.rax {
+                1 => {
+                    // SYS_WRITE(fd, buf, len)
+                    let ptr = tf.rsi;
+                    let len = tf.rdx as usize;
+                    if len > 4096 {
+                        tf.rax = (-14i64) as u64; // -EFAULT
+                        return;
+                    }
+                    if from_user {
+                        let cr3 = unsafe { crate::arch::x86_64::io::read_cr3() };
+                        if !crate::mm::vmm::is_user_range_mapped(cr3, ptr, len, false) {
+                            tf.rax = (-14i64) as u64; // -EFAULT
+                            return;
+                        }
+                    }
+                    if ptr != 0 {
+                        let slice = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+                        if let Ok(s) = core::str::from_utf8(slice) {
+                            crate::printk!("{}", s);
+                            tf.rax = len as u64;
+                        } else {
+                            tf.rax = (-14i64) as u64;
+                        }
+                    } else {
+                        tf.rax = (-14i64) as u64;
+                    }
+                }
+                39 => {
+                    // SYS_GETPID
+                    tf.rax = sched::current_pid() as u64;
+                }
+                60 => {
+                    // SYS_EXIT(code)
+                    let pid = sched::current_pid();
+                    crate::printk!("[proc] PID {} exited (code={})\n", pid, tf.rdi as i64);
+                    sched::exit_current();
+                }
+                _ => tf.rax = (-38i64) as u64, // -ENOSYS
+            }
+        }
+        v if v < 32 => {
+            let cr2 = unsafe { read_cr2() };
+            if (tf.cs & 3) == 3 {
+                let pid = sched::current_pid();
+                crate::printk!(
+                    "[PROC FAULT] PID={} exception=#{} err=0x{:x} RIP=0x{:016x} CR2=0x{:016x} -> killed\n",
+                    pid, v, tf.err_code, tf.rip, cr2
+                );
+                sched::exit_current();
+            }
+            crate::eprintk!(
+                "\n[KERNEL PANIC] CPU Exception #{} (err=0x{:x})\n  RIP=0x{:016x} RSP=0x{:016x} CR2=0x{:016x}\n  RAX=0x{:016x} RBX=0x{:016x} RCX=0x{:016x} RDX=0x{:016x}\nSystem halted.\n",
+                v, tf.err_code, tf.rip, tf.rsp, cr2, tf.rax, tf.rbx, tf.rcx, tf.rdx
+            );
+            loop {
+                unsafe {
+                    crate::arch::x86_64::io::cli();
+                    crate::arch::x86_64::io::hlt();
+                }
+            }
+        }
+        _ => {}
+    }
+}
