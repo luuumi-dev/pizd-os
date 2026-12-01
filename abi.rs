@@ -1,0 +1,107 @@
+// Контракт системных вызовов RUSTOS.
+//
+// Один файл включается и ядром, и пользовательскими программами, и хостовыми
+// тестами, поэтому номера не могут разойтись между ними.
+//
+// Это НАШ ABI, а не Linux/POSIX: номера и семантика выбраны нами. Совместимость
+// с чужими ABI, если появится, будет отдельным слоем поверх этого контракта.
+//
+// Диапазоны: 0..=127 — ядро ABI, 128..=255 — расширения, 256+ — зарезервировано.
+
+/// Версия контракта. Меняется при несовместимом изменении семантики вызова.
+pub const ABI_VERSION: u32 = 2;
+
+// --- Ввод-вывод ---
+/// `read(fd, buf, len) -> n | -errno`
+pub const SYS_READ: u64 = 0;
+/// `write(fd, buf, len) -> n | -errno`
+pub const SYS_WRITE: u64 = 1;
+/// `open(path, path_len, flags) -> fd | -errno` (появится вместе с VFS)
+pub const SYS_OPEN: u64 = 2;
+/// `close(fd) -> 0 | -errno`
+pub const SYS_CLOSE: u64 = 3;
+/// `lseek(fd, offset, whence) -> new_offset | -errno`
+pub const SYS_LSEEK: u64 = 4;
+/// `stat(path, path_len, buf, len) -> 0 | -errno`
+pub const SYS_STAT: u64 = 5;
+/// `fstat(fd, buf, len) -> 0 | -errno`
+pub const SYS_FSTAT: u64 = 6;
+/// `dup(fd) -> fd | -errno`
+pub const SYS_DUP: u64 = 7;
+
+// --- Процессы ---
+/// `getpid() -> pid`
+pub const SYS_GETPID: u64 = 8;
+/// `getppid() -> pid`
+pub const SYS_GETPPID: u64 = 9;
+/// `exit(code)` — не возвращается
+pub const SYS_EXIT: u64 = 10;
+/// `waitpid(pid, status_buf) -> pid | -errno`
+pub const SYS_WAITPID: u64 = 11;
+/// `spawn(path, path_len, args, args_len) -> pid | -errno`
+pub const SYS_SPAWN: u64 = 12;
+/// `kill(pid, sig) -> 0 | -errno`
+pub const SYS_KILL: u64 = 13;
+/// `fork() -> pid` (появится вместе с клонированием адресного пространства)
+pub const SYS_FORK: u64 = 14;
+/// `execve(path, path_len, argv, argv_len) -> -errno` при ошибке
+pub const SYS_EXECVE: u64 = 15;
+
+// --- Файловая система ---
+/// `chdir(path, path_len) -> 0 | -errno`
+pub const SYS_CHDIR: u64 = 16;
+/// `getcwd(buf, len) -> bytes | -errno`
+pub const SYS_GETCWD: u64 = 17;
+/// `mkdir(path, path_len) -> 0 | -errno`
+pub const SYS_MKDIR: u64 = 18;
+/// `unlink(path, path_len) -> 0 | -errno`
+pub const SYS_UNLINK: u64 = 19;
+/// `getdents(fd, buf, len) -> bytes | -errno`
+pub const SYS_GETDENTS: u64 = 20;
+
+// --- Диагностика и временные расширения (128..=255) ---
+/// `ps(buf, len) -> bytes`
+pub const SYS_PS: u64 = 128;
+/// `list(path, path_len, buf, len) -> bytes` — временно, до getdents
+pub const SYS_LIST: u64 = 129;
+/// `fread(path, path_len, buf, len) -> n` — временно, до open/read
+pub const SYS_FREAD: u64 = 130;
+/// `fwrite(path, path_len, buf, len) -> n` — временно, до open/write
+pub const SYS_FWRITE: u64 = 131;
+
+pub struct SyscallSpec {
+    pub num: u64,
+    pub name: &'static str,
+    /// Сколько аргументов читает обработчик (0..=4).
+    pub argc: usize,
+    /// Реализован ли вызов в текущем ядре.
+    pub implemented: bool,
+}
+
+pub const SYSCALLS: &[SyscallSpec] = &[
+    SyscallSpec { num: SYS_READ, name: "read", argc: 3, implemented: true },
+    SyscallSpec { num: SYS_WRITE, name: "write", argc: 3, implemented: true },
+    SyscallSpec { num: SYS_OPEN, name: "open", argc: 3, implemented: false },
+    SyscallSpec { num: SYS_CLOSE, name: "close", argc: 1, implemented: false },
+    SyscallSpec { num: SYS_LSEEK, name: "lseek", argc: 3, implemented: false },
+    SyscallSpec { num: SYS_STAT, name: "stat", argc: 4, implemented: false },
+    SyscallSpec { num: SYS_FSTAT, name: "fstat", argc: 3, implemented: false },
+    SyscallSpec { num: SYS_DUP, name: "dup", argc: 1, implemented: false },
+    SyscallSpec { num: SYS_GETPID, name: "getpid", argc: 0, implemented: true },
+    SyscallSpec { num: SYS_GETPPID, name: "getppid", argc: 0, implemented: false },
+    SyscallSpec { num: SYS_EXIT, name: "exit", argc: 1, implemented: true },
+    SyscallSpec { num: SYS_WAITPID, name: "waitpid", argc: 2, implemented: true },
+    SyscallSpec { num: SYS_SPAWN, name: "spawn", argc: 4, implemented: true },
+    SyscallSpec { num: SYS_KILL, name: "kill", argc: 2, implemented: true },
+    SyscallSpec { num: SYS_FORK, name: "fork", argc: 0, implemented: false },
+    SyscallSpec { num: SYS_EXECVE, name: "execve", argc: 4, implemented: false },
+    SyscallSpec { num: SYS_CHDIR, name: "chdir", argc: 2, implemented: false },
+    SyscallSpec { num: SYS_GETCWD, name: "getcwd", argc: 2, implemented: false },
+    SyscallSpec { num: SYS_MKDIR, name: "mkdir", argc: 2, implemented: true },
+    SyscallSpec { num: SYS_UNLINK, name: "unlink", argc: 2, implemented: false },
+    SyscallSpec { num: SYS_GETDENTS, name: "getdents", argc: 3, implemented: false },
+    SyscallSpec { num: SYS_PS, name: "ps", argc: 2, implemented: true },
+    SyscallSpec { num: SYS_LIST, name: "list", argc: 4, implemented: true },
+    SyscallSpec { num: SYS_FREAD, name: "fread", argc: 4, implemented: true },
+    SyscallSpec { num: SYS_FWRITE, name: "fwrite", argc: 4, implemented: true },
+];

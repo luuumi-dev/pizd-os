@@ -7,18 +7,7 @@
 
 use core::arch::asm;
 
-pub const SYS_READ: u64 = 0;
-pub const SYS_WRITE: u64 = 1;
-pub const SYS_GETPID: u64 = 39;
-pub const SYS_EXIT: u64 = 60;
-pub const SYS_FREAD: u64 = 62;
-pub const SYS_FWRITE: u64 = 63;
-pub const SYS_SPAWN: u64 = 64;
-pub const SYS_WAITPID: u64 = 65;
-pub const SYS_LIST: u64 = 66;
-pub const SYS_MKDIR: u64 = 67;
-pub const SYS_PS: u64 = 68;
-pub const SYS_KILL: u64 = 69;
+include!("../abi.rs");
 
 pub fn syscall4(num: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     let ret: i64;

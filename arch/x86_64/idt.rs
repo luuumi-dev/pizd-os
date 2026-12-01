@@ -1,5 +1,6 @@
 use crate::arch::x86_64::{io::read_cr2, pic, pit};
 use crate::drivers::keyboard;
+use crate::abi;
 use crate::kernel::sched;
 
 #[repr(C, packed)]
@@ -157,7 +158,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
         128 => {
             let from_user = (tf.cs & 3) == 3;
             match tf.rax {
-                1 => {
+                abi::SYS_WRITE => {
                     // SYS_WRITE(fd, buf, len)
                     let ptr = tf.rsi;
                     let len = tf.rdx as usize;
@@ -184,11 +185,11 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         tf.rax = (-14i64) as u64;
                     }
                 }
-                39 => {
+                abi::SYS_GETPID => {
                     // SYS_GETPID
                     tf.rax = sched::current_pid() as u64;
                 }
-                0 => {
+                abi::SYS_READ => {
                     // SYS_READ(fd, buf, len) — пока только консоль (fd 0)
                     if tf.rdi != 0 {
                         tf.rax = (-9i64) as u64; // -EBADF
@@ -225,7 +226,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         None => tf.rax = (-4i64) as u64, // -EINTR
                     }
                 }
-                62 => {
+                abi::SYS_FREAD => {
                     // SYS_FREAD(path_ptr, path_len, buf, len)
                     let (Some(path), Some(out)) = (user_path(tf.rdi, tf.rsi), user_buf(tf.rdx, tf.r10, true))
                     else {
@@ -237,7 +238,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
-                63 => {
+                abi::SYS_FWRITE => {
                     // SYS_FWRITE(path_ptr, path_len, buf, len)
                     let (Some(path), Some(data)) = (user_path(tf.rdi, tf.rsi), user_buf(tf.rdx, tf.r10, false))
                     else {
@@ -249,7 +250,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
-                68 => {
+                abi::SYS_PS => {
                     // SYS_PS(buf, len) -> текст таблицы задач
                     let Some(out) = user_buf(tf.rdi, tf.rsi, true) else {
                         tf.rax = (-14i64) as u64;
@@ -257,7 +258,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     };
                     tf.rax = sched::ps_lines(out) as u64;
                 }
-                69 => {
+                abi::SYS_KILL => {
                     // SYS_KILL(pid)
                     tf.rax = if sched::kill(tf.rdi as u32) {
                         0
@@ -265,13 +266,13 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         (-3i64) as u64 // -ESRCH
                     };
                 }
-                60 => {
+                abi::SYS_EXIT => {
                     // SYS_EXIT(code)
                     let pid = sched::current_pid();
                     crate::printk!("[proc] PID {} exited (code={})\n", pid, tf.rdi as i64);
                     sched::exit_current(tf.rdi as i64);
                 }
-                64 => {
+                abi::SYS_SPAWN => {
                     // SYS_SPAWN(path_ptr, path_len, args_ptr, args_len) -> pid
                     let Some(path) = user_path(tf.rdi, tf.rsi) else {
                         tf.rax = (-14i64) as u64;
@@ -289,7 +290,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
-                65 => {
+                abi::SYS_WAITPID => {
                     // SYS_WAITPID(pid) -> код выхода или -ECHILD
                     let pid = tf.rdi as u32;
                     tf.rax = match sched::wait_for(pid) {
@@ -298,7 +299,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     };
                     sched::reap_dead();
                 }
-                66 => {
+                abi::SYS_LIST => {
                     // SYS_LIST(path_ptr, path_len, buf, len) -> имена через '\n', каталоги с '/'
                     let Some(path) = user_path(tf.rdi, tf.rsi) else {
                         tf.rax = (-14i64) as u64;
@@ -336,7 +337,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
-                67 => {
+                abi::SYS_MKDIR => {
                     // SYS_MKDIR(path_ptr, path_len)
                     let Some(path) = user_path(tf.rdi, tf.rsi) else {
                         tf.rax = (-14i64) as u64;

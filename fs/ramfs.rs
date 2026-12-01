@@ -18,6 +18,8 @@ struct FileEntry {
     kind: FileKind,
     data: *mut u8,
     size: usize,
+    /// Выделенная ёмкость буфера; >= size.
+    cap: usize,
 }
 
 unsafe impl Send for FileEntry {}
@@ -31,6 +33,7 @@ impl FileEntry {
             kind: FileKind::Text,
             data: core::ptr::null_mut(),
             size: 0,
+            cap: 0,
         }
     }
 }
@@ -67,10 +70,11 @@ pub fn write_file(name: &str, data: &[u8], kind: FileKind) -> bool {
 
     // Allocate outside RAMFS lock to respect lock ordering (RAMFS -> HEAP would violate if reversed;
     // allocating first avoids holding RAMFS across kmalloc).
-    let new_ptr = if data.is_empty() {
+    let cap = if data.is_empty() { 0 } else { (data.len() + 4095) & !4095 };
+    let new_ptr = if cap == 0 {
         core::ptr::null_mut()
     } else {
-        let p = kmalloc(data.len());
+        let p = kmalloc(cap);
         if p.is_null() {
             return false;
         }
@@ -97,6 +101,7 @@ pub fn write_file(name: &str, data: &[u8], kind: FileKind) -> bool {
             fs.files[s].kind = kind;
             fs.files[s].data = new_ptr;
             fs.files[s].size = data.len();
+            fs.files[s].cap = cap;
             true
         } else {
             false
@@ -127,6 +132,105 @@ pub fn read_into(name: &str, out: &mut [u8]) -> Result<(usize, FileKind), &'stat
         }
     }
     Ok((f.size, f.kind))
+}
+
+/// Читает диапазон файла. Возвращает число прочитанных байт.
+pub fn read_at(name: &str, offset: usize, out: &mut [u8]) -> Result<usize, &'static str> {
+    let fs = RAMFS.lock();
+    let idx = fs.find_idx(name).ok_or("not found")?;
+    let f = &fs.files[idx];
+    if offset >= f.size || out.is_empty() {
+        return Ok(0);
+    }
+    let n = (f.size - offset).min(out.len());
+    unsafe {
+        core::ptr::copy_nonoverlapping(f.data.add(offset), out.as_mut_ptr(), n);
+    }
+    Ok(n)
+}
+
+/// Пишет диапазон, при необходимости расширяя файл. Возвращает число записанных байт.
+pub fn write_at(name: &str, offset: usize, data: &[u8]) -> Result<usize, &'static str> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let nb = name.as_bytes();
+    if nb.is_empty() || nb.len() > MAX_NAME {
+        return Err("bad name");
+    }
+    let needed = offset + data.len();
+
+    // Проверяем, хватает ли ёмкости; при нехватке выделяем буфер вне блокировки,
+    // чтобы не нарушать порядок RAMFS -> HEAP.
+    let grow_to = {
+        let fs = RAMFS.lock();
+        match fs.find_idx(name) {
+            Some(idx) => {
+                let f = &fs.files[idx];
+                if needed <= f.cap {
+                    None
+                } else {
+                    Some(needed.next_multiple_of(4096))
+                }
+            }
+            None => {
+                if offset != 0 {
+                    return Err("not found");
+                }
+                Some(needed.next_multiple_of(4096))
+            }
+        }
+    };
+
+    let mut new_ptr = core::ptr::null_mut();
+    if let Some(cap) = grow_to {
+        let p = kmalloc(cap);
+        if p.is_null() {
+            return Err("out of heap");
+        }
+        unsafe { core::ptr::write_bytes(p, 0, cap); }
+        new_ptr = p;
+        // Копируем старое содержимое и освобождаем прежний буфер.
+        let mut old_ptr = core::ptr::null_mut();
+        {
+            let mut fs = RAMFS.lock();
+            if let Some(idx) = fs.find_idx(name) {
+                old_ptr = fs.files[idx].data;
+                let old_size = fs.files[idx].size;
+                if !old_ptr.is_null() {
+                    unsafe { core::ptr::copy_nonoverlapping(old_ptr, new_ptr, old_size); }
+                }
+                fs.files[idx].data = new_ptr;
+                fs.files[idx].cap = cap;
+            } else {
+                let slot = fs.files.iter().position(|f| !f.used);
+                let Some(slot) = slot else {
+                    kfree(new_ptr);
+                    return Err("ramfs full");
+                };
+                fs.files[slot].used = true;
+                fs.files[slot].name[..nb.len()].copy_from_slice(nb);
+                fs.files[slot].name_len = nb.len();
+                fs.files[slot].kind = FileKind::Text;
+                fs.files[slot].data = new_ptr;
+                fs.files[slot].size = 0;
+                fs.files[slot].cap = cap;
+            }
+        }
+        if !old_ptr.is_null() {
+            kfree(old_ptr);
+        }
+    }
+
+    let mut fs = RAMFS.lock();
+    let idx = fs.find_idx(name).ok_or("not found")?;
+    unsafe {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), fs.files[idx].data.add(offset), data.len());
+    }
+    if needed > fs.files[idx].size {
+        fs.files[idx].size = needed;
+    }
+    Ok(data.len())
 }
 
 pub fn remove_file(name: &str) -> bool {

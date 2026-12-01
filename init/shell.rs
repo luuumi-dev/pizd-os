@@ -113,7 +113,7 @@ fn cmd_ring3test() {
         0xBA, 0x08, 0x00, 0x00, 0x00,             // mov edx, 8
         0xCD, 0x80,                               // int 0x80 -> RAX = -14
         0x48, 0x89, 0xC7,                         // mov rdi, rax
-        0xB8, 0x3C,                               // mov eax, 60 (SYS_EXIT)
+        0xB8, crate::abi::SYS_EXIT as u8,         // mov eax, SYS_EXIT
         0x00, 0x00, 0x00,                         // imm32 = 60
         0xCD, 0x80,                               // int 0x80
     ]);
@@ -471,7 +471,7 @@ fn exec_cmd(line: &str) {
         unsafe {
             core::arch::asm!(
                 "int 0x80",
-                in("rax") 1u64,
+                in("rax") crate::abi::SYS_WRITE,
                 in("rdi") 1u64,
                 in("rsi") msg.as_ptr() as u64,
                 in("rdx") msg.len() as u64,
@@ -479,7 +479,7 @@ fn exec_cmd(line: &str) {
             );
             core::arch::asm!(
                 "int 0x80",
-                in("rax") 39u64,
+                in("rax") crate::abi::SYS_GETPID,
                 lateout("rax") pid,
             );
         }
