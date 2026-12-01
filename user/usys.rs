@@ -16,6 +16,7 @@ pub const SYS_FWRITE: u64 = 63;
 pub const SYS_SPAWN: u64 = 64;
 pub const SYS_WAITPID: u64 = 65;
 pub const SYS_LIST: u64 = 66;
+pub const SYS_MKDIR: u64 = 67;
 
 pub fn syscall4(num: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     let ret: i64;
@@ -102,8 +103,18 @@ pub fn waitpid(pid: u64) -> i64 {
     syscall3(SYS_WAITPID, pid, 0, 0)
 }
 
-pub fn list(buf: &mut [u8]) -> i64 {
-    syscall3(SYS_LIST, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+pub fn list(path: &str, buf: &mut [u8]) -> i64 {
+    syscall4(
+        SYS_LIST,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
+}
+
+pub fn mkdir(path: &str) -> i64 {
+    syscall3(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0)
 }
 
 pub fn getpid() -> u64 {

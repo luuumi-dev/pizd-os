@@ -23,6 +23,8 @@ test: | $(BUILD)
 	./$(BUILD)/memory_tests --test-threads=1
 	rustc --edition 2021 --test tests/block_driver.rs -o $(BUILD)/block_tests
 	./$(BUILD)/block_tests
+	rustc --edition 2021 --test tests/diskfs_logic.rs -o $(BUILD)/diskfs_tests
+	./$(BUILD)/diskfs_tests
 
 $(BUILD):
 	mkdir -p $(BUILD)

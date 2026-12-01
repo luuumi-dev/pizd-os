@@ -15,8 +15,8 @@ const LIST_BUF: usize = 512;
 fn help() {
     print("commands:\n");
     print("  help            this text\n");
-    print("  ls              files on the persistent disk (/mnt)\n");
-    print("  cat <file>      print a file\n");
+    print("  ls [path]       list /mnt (or a subdirectory)\n");
+    print("  mkdir <path>    create a directory on /mnt\n  cat <file>      print a file\n");
     print("  edit <file>     append lines, '.' saves\n");
     print("  run <file> [a]  start a program and wait for it\n");
     print("  pid             this process id\n");
@@ -109,14 +109,29 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                 print("\n");
             }
             "ls" => {
+                let path = if rest.is_empty() { "/mnt" } else { rest };
                 let mut buf = [0u8; LIST_BUF];
-                let r = list(&mut buf);
+                let r = list(path, &mut buf);
                 if r < 0 {
                     print_errno("ls", r);
                 } else if r == 0 {
                     print("(empty)\n");
                 } else {
                     write(1, &buf[..r as usize]);
+                }
+            }
+            "mkdir" => {
+                if rest.is_empty() {
+                    print("usage: mkdir /mnt/<dir>\n");
+                    continue;
+                }
+                let r = mkdir(rest);
+                if r < 0 {
+                    print_errno(rest, r);
+                } else {
+                    print("created ");
+                    print(rest);
+                    print("\n");
                 }
             }
             "cat" => {

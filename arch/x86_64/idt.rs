@@ -283,25 +283,57 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     sched::reap_dead();
                 }
                 66 => {
-                    // SYS_LIST(buf, len) -> байты, имена через '\n'
-                    let Some(out) = user_buf(tf.rdi, tf.rsi, true) else {
+                    // SYS_LIST(path_ptr, path_len, buf, len) -> имена через '\n', каталоги с '/'
+                    let Some(path) = user_path(tf.rdi, tf.rsi) else {
                         tf.rax = (-14i64) as u64;
                         return;
                     };
+                    let Some(out) = user_buf(tf.rdx, tf.r10, true) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let Some(inner) = crate::fs::path::disk_path(path) else {
+                        tf.rax = (-22i64) as u64;
+                        return;
+                    };
                     let mut entries = [crate::fs::diskfs::Entry::empty(); 32];
-                    let n = crate::fs::diskfs::list(&mut entries);
-                    let mut written = 0usize;
-                    for e in entries.iter().take(n) {
-                        let name = e.name_str().as_bytes();
-                        if written + name.len() + 1 > out.len() {
-                            break;
+                    tf.rax = match crate::fs::diskfs::list_dir(inner, &mut entries) {
+                        Ok(n) => {
+                            let mut written = 0usize;
+                            for e in entries.iter().take(n) {
+                                let name = e.name_str().as_bytes();
+                                let suffix: &[u8] = if e.kind == crate::fs::diskfs::Kind::Dir {
+                                    b"/\n"
+                                } else {
+                                    b"\n"
+                                };
+                                if written + name.len() + suffix.len() > out.len() {
+                                    break;
+                                }
+                                out[written..written + name.len()].copy_from_slice(name);
+                                written += name.len();
+                                out[written..written + suffix.len()].copy_from_slice(suffix);
+                                written += suffix.len();
+                            }
+                            written as u64
                         }
-                        out[written..written + name.len()].copy_from_slice(name);
-                        written += name.len();
-                        out[written] = b'\n';
-                        written += 1;
-                    }
-                    tf.rax = written as u64;
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                67 => {
+                    // SYS_MKDIR(path_ptr, path_len)
+                    let Some(path) = user_path(tf.rdi, tf.rsi) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let Some(inner) = crate::fs::path::disk_path(path) else {
+                        tf.rax = (-22i64) as u64;
+                        return;
+                    };
+                    tf.rax = match crate::fs::diskfs::mkdir(inner) {
+                        Ok(()) => 0,
+                        Err(e) => fs_errno(e),
+                    };
                 }
                 _ => tf.rax = (-38i64) as u64, // -ENOSYS
             }

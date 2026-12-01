@@ -1,7 +1,7 @@
 use crate::arch::x86_64::{io::reboot_8042, pit};
 use crate::drivers::{tty, vga};
 use crate::fs::diskfs;
-use crate::fs::path::{disk_name, read as fs_read, write as fs_write};
+use crate::fs::path::{disk_path, mkdir as fs_mkdir, read as fs_read, write as fs_write};
 use crate::fs::ramfs::{self, FileKind};
 
 fn read_path(path: &str, buf: &mut [u8]) -> Result<(usize, FileKind), &'static str> {
@@ -211,27 +211,40 @@ fn cmd_ls(arg: &str) {
         ramfs::list_files();
         return;
     }
-    if arg == "/mnt" || arg == "/mnt/" {
-        if !diskfs::is_mounted() {
-            crate::printk!("ls: /mnt: not mounted (use 'mount' or 'mkfs')\n");
-            return;
-        }
-        let mut entries = [diskfs::Entry::empty(); 32];
-        let n = diskfs::list(&mut entries);
-        if n == 0 {
-            crate::printk!("/mnt: empty\n");
-            return;
-        }
-        for e in entries.iter().take(n) {
-            let kind = match e.kind {
-                FileKind::Text => "text",
-                FileKind::Binary => "bin ",
-            };
-            crate::printk!("  {:<32} {:>7} B  {}\n", e.name_str(), e.size, kind);
-        }
+    let Some(inner) = disk_path(arg) else {
+        crate::printk!("ls: {}: no such mount point\n", arg);
+        return;
+    };
+    if !diskfs::is_mounted() {
+        crate::printk!("ls: {}: not mounted (use 'mount' or 'mkfs')\n", arg);
         return;
     }
-    crate::printk!("ls: {}: no such mount point\n", arg);
+    let mut entries = [diskfs::Entry::empty(); 64];
+    match diskfs::list_dir(inner, &mut entries) {
+        Ok(0) => crate::printk!("{}: empty\n", arg),
+        Ok(n) => {
+            for e in entries.iter().take(n) {
+                let kind = match e.kind {
+                    diskfs::Kind::Dir => "dir ",
+                    diskfs::Kind::Text => "text",
+                    diskfs::Kind::Binary => "bin ",
+                };
+                crate::printk!("  {:<32} {:>7} B  {}\n", e.name_str(), e.size, kind);
+            }
+        }
+        Err(e) => print_fs_error("ls", arg, e),
+    }
+}
+
+fn cmd_mkdir(arg: &str) {
+    if arg.is_empty() {
+        crate::printk!("usage: mkdir /mnt/<dir>\n");
+        return;
+    }
+    match fs_mkdir(arg) {
+        Ok(()) => crate::printk!("created {}\n", arg),
+        Err(e) => print_fs_error("mkdir", arg, e),
+    }
 }
 
 fn cmd_mkfs(force: bool) {
@@ -290,8 +303,8 @@ fn cmd_install(args: &str) {
         crate::printk!("usage: install <ramfs-file> /mnt/<name>\n");
         return;
     };
-    let Some(dst_name) = disk_name(dst) else {
-        crate::printk!("install: destination must be /mnt/<name>\n");
+    let Some(dst_path) = disk_path(dst) else {
+        crate::printk!("install: destination must be /mnt/<path>\n");
         return;
     };
     let buf_ptr = kmalloc::kmalloc(32768);
@@ -302,7 +315,7 @@ fn cmd_install(args: &str) {
     let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 32768) };
     match ramfs::read_into(src, buf) {
         Ok((n, kind)) => {
-            let res = diskfs::write_file(dst_name, &buf[..n], kind);
+            let res = diskfs::write_file(dst_path, &buf[..n], kind);
             kmalloc::kfree(buf_ptr);
             match res {
                 Ok(()) => crate::printk!("installed {} -> {} ({} bytes)\n", src, dst, n),
@@ -379,7 +392,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, run <elf>, install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -389,6 +402,8 @@ fn exec_cmd(line: &str) {
         cmd_block(args, true);
     } else if let Some(name) = cmd.strip_prefix("run ") {
         cmd_run(name.trim());
+    } else if let Some(path) = cmd.strip_prefix("mkdir ") {
+        cmd_mkdir(path.trim());
     } else if cmd == "mkfs" {
         cmd_mkfs(false);
     } else if cmd == "mkfs --force" {
@@ -423,8 +438,8 @@ fn exec_cmd(line: &str) {
         cmd_write(name.trim());
     } else if let Some(path) = cmd.strip_prefix("rm ") {
         let path = path.trim();
-        match disk_name(path) {
-            Some(name) => match diskfs::remove_file(name) {
+        match disk_path(path) {
+            Some(inner) => match diskfs::remove(inner) {
                 Ok(()) => crate::printk!("removed {}\n", path),
                 Err(e) => print_fs_error("rm", path, e),
             },

@@ -190,6 +190,20 @@ def filesystem_test():
             assert b'file: ' not in out, out
             out = vm.command('run ucat.elf /mnt/u.txt ignored extra args')
             assert b'alpha' in out, out
+            # Directories: nested paths, refusal to remove a non-empty dir.
+            assert b'created /mnt/docs' in vm.command('mkdir /mnt/docs')
+            out = vm.write_file('/mnt/docs/readme', ['in subdir'])
+            assert b'saved /mnt/docs/readme (10 bytes)' in out, out
+            out = vm.command('ls /mnt')
+            assert b'docs' in out and b'dir' in out, out
+            out = vm.command('ls /mnt/docs')
+            assert b'readme' in out, out
+            assert b'in subdir' in vm.command('cat /mnt/docs/readme')
+            assert b'installed hello.elf -> /mnt/docs/hello.elf' in vm.command(
+                'install hello.elf /mnt/docs/hello.elf')
+            out = vm.command('run /mnt/docs/hello.elf')
+            assert b'hello from Rust Ring 3!' in out, out
+            assert b'directory not empty' in vm.command('rm /mnt/docs')
             # Destructive format must refuse while files exist.
             assert b'rerun' in vm.command('mkfs')
             assert b'hello.elf' in vm.command('ls /mnt')
@@ -210,6 +224,15 @@ def filesystem_test():
             vm.send('/mnt/u.txt\n')
             out = vm.until(vm.prompt)
             assert b'alpha' in out and b'beta' in out, out
+            # Directory contents survived the reboot too.
+            out = vm.command('ls /mnt/docs')
+            assert b'readme' in out and b'hello.elf' in out, out
+            assert b'in subdir' in vm.command('cat /mnt/docs/readme')
+            assert b'removed /mnt/docs/readme' in vm.command('rm /mnt/docs/readme')
+            assert b'removed /mnt/docs/hello.elf' in vm.command('rm /mnt/docs/hello.elf')
+            assert b'removed /mnt/docs' in vm.command('rm /mnt/docs')
+            out = vm.command('ls /mnt')
+            assert b'docs' not in out, out
             assert b'removed /mnt/note' in vm.command('rm /mnt/note')
             assert b'not found' in vm.command('cat /mnt/note')
             assert b'not found' in vm.command('cat /mnt/absent')
@@ -227,7 +250,7 @@ def filesystem_test():
             assert b'hello.elf' in vm.command('ls /mnt')
         finally:
             vm.close()
-        print('PASS: RUSTFS mkfs, write, cat, install, run-from-disk, ring3 uedit/ucat via syscalls, mkfs guard, rm, persistence across 3 boots')
+        print('PASS: RUSTFS mkfs, dirs, nested write/cat/install/run, ring3 uedit/ucat via syscalls, mkfs guard, rm, persistence across 3 boots')
 
     with tempfile.TemporaryDirectory(prefix='qemu-ush-', dir='build') as temp:
         disk = Path(temp) / 'ush.raw'
