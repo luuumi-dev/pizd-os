@@ -253,6 +253,20 @@ fn cmd_ls(arg: &str) {
     }
 }
 
+fn cmd_netinfo() {
+    // Ленивая инициализация: без сети устройство не нужно.
+    crate::drivers::virtio_net::init();
+    if !crate::drivers::virtio_net::is_ready() {
+        crate::printk!("net: no virtio-net device\n");
+        return;
+    }
+    let mac = crate::drivers::virtio_net::mac();
+    crate::printk!(
+        "net: virtio-net ready, mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    );
+}
+
 fn cmd_bench() {
     use crate::arch::x86_64::io::{hlt, rdtsc};
     use crate::arch::x86_64::pit;
@@ -482,7 +496,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -492,6 +506,8 @@ fn exec_cmd(line: &str) {
         cmd_block(args, true);
     } else if let Some(name) = cmd.strip_prefix("run ") {
         cmd_run(name.trim());
+    } else if cmd == "netinfo" {
+        cmd_netinfo();
     } else if cmd == "bench" {
         cmd_bench();
     } else if let Some(args) = cmd.strip_prefix("chmod ") {
