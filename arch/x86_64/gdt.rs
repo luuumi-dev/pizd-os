@@ -64,10 +64,34 @@ extern "C" {
     fn load_gdt_and_tss(gdtr: *const Gdtr, tss_sel: u16);
 }
 
+/// Стек для double fault: отдельная статическая область, потому что обычный
+/// стек задачи к этому моменту может быть уже испорчен.
+#[repr(C, align(16))]
+struct DfStack([u8; 8192]);
+
+static mut DOUBLE_FAULT_STACK: DfStack = DfStack([0; 8192]);
+
+pub fn double_fault_stack_top() -> u64 {
+    unsafe {
+        let base = (&raw mut DOUBLE_FAULT_STACK.0) as *mut u8;
+        (base as u64 + 8192) & !0xF
+    }
+}
+
+/// Задаёт стек IST (индекс 0..6 соответствует IST1..IST7).
+pub fn set_ist(index: usize, top: u64) {
+    if index < 7 {
+        unsafe {
+            TSS.force_get_unchecked().ist[index] = top;
+        }
+    }
+}
+
 pub fn init(initial_rsp0: u64) {
     unsafe {
         let tss_ptr = TSS.force_get_unchecked();
         tss_ptr.rsp0 = initial_rsp0;
+        tss_ptr.ist[0] = double_fault_stack_top();
         let base = tss_ptr as *const Tss64 as u64;
         let limit = (core::mem::size_of::<Tss64>() - 1) as u64;
 

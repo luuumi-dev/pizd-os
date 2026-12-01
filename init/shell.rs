@@ -398,6 +398,24 @@ fn cmd_screendump() {
     }
 }
 
+#[inline(never)]
+fn stack_probe(depth: usize) -> usize {
+    let mut pad = [0u8; 256];
+    unsafe { core::ptr::write_volatile(&mut pad[0], depth as u8) };
+    let here = (&raw const pad) as usize;
+    if depth < 100_000 {
+        return stack_probe(depth + 1) ^ here;
+    }
+    here
+}
+
+fn cmd_stackoverflow() {
+    crate::printk!("overflow: probing the guard page on purpose\n");
+    let v = stack_probe(0);
+    // Сюда попадать не должны: переполнение обязано упереться в защитную страницу.
+    crate::printk!("overflow: survived depth probe (unexpected) {}\n", v);
+}
+
 fn cmd_stackcheck() {
     match crate::kernel::sched::check_stacks() {
         Ok(n) => crate::printk!("stacks: {} guards intact\n", n),
@@ -679,6 +697,8 @@ fn exec_cmd(line: &str) {
         cmd_dns(arg.trim());
     } else if let Some(arg) = cmd.strip_prefix("ping ") {
         cmd_ping(arg.trim());
+    } else if cmd == "stackoverflow" {
+        cmd_stackoverflow();
     } else if cmd == "stackcheck" {
         cmd_stackcheck();
     } else if cmd == "heapcheck" {
@@ -741,16 +761,17 @@ fn exec_cmd(line: &str) {
     } else if cmd == "ps" {
         sched::ps_dump();
     } else if cmd == "free" {
-        let (total_kb, free_kb) = pmm::stats();
+        let mem = pmm::meminfo();
         let (h_used, h_free) = kmalloc::stats();
         crate::printk!(
-            "PMM:  total {} KB, free {} KB, used {} KB\nHeap: used {} B, free {} B\n",
-            total_kb,
-            free_kb,
-            total_kb - free_kb,
-            h_used,
-            h_free
+            "PMM:  physical {} KB, managed {} KB (cap {} KB), free {} KB, used {} KB\n",
+            mem.physical_kb,
+            mem.managed_kb,
+            mem.cap_kb,
+            mem.free_kb,
+            mem.managed_kb - mem.free_kb
         );
+        crate::printk!("Heap: used {} B, free {} B\n", h_used, h_free);
     } else if cmd == "uptime" {
         let j = pit::jiffies();
         crate::printk!("{}.{:02}s ({} jiffies)\n", j / pit::HZ, (j % pit::HZ) * 100 / pit::HZ, j);

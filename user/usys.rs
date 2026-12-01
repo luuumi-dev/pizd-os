@@ -130,6 +130,10 @@ pub fn signal(sig: u64, disposition: u64) -> i64 {
     syscall3(SYS_SIGNAL, sig, disposition, 0)
 }
 
+pub fn unlink(path: &str) -> i64 {
+    syscall3(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0)
+}
+
 pub fn mkdir(path: &str) -> i64 {
     syscall3(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0)
 }

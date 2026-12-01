@@ -39,9 +39,8 @@ pub mod fs {
     pub mod diskfs;
     pub mod mount;
     pub mod path;
-    pub mod root;
     pub mod ramfs;
-    pub mod vfs;
+    pub mod root;
 }
 
 pub mod init {
@@ -52,6 +51,7 @@ pub mod init {
 pub mod kernel {
     pub mod elf;
     pub mod exec;
+    pub mod kstack;
     pub mod printk;
     pub mod sched;
     pub mod sync;

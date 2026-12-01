@@ -311,4 +311,5 @@ pub fn seed() {
     write_file("uhttp.elf", include_bytes!("../build/uhttp.elf"), FileKind::Binary);
     write_file("utui.elf", include_bytes!("../build/utui.elf"), FileKind::Binary);
     write_file("ufd.elf", include_bytes!("../build/ufd.elf"), FileKind::Binary);
+    write_file("uforkctx.elf", include_bytes!("../build/uforkctx.elf"), FileKind::Binary);
 }

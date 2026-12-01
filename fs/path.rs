@@ -114,7 +114,10 @@ fn check_parent(path: &str) -> Result<(), &'static str> {
         Some(0) | None => "/",
         Some(idx) => &path[..idx],
     };
-    check(parent, Access::Write)
+    // Запись в каталог без права поиска не даёт создать или удалить в нём файл:
+    // нужны оба права. check() проверяет ещё и всех предков.
+    check(parent, Access::Write)?;
+    check(parent, Access::Execute)
 }
 
 /// Читает диапазон файла, не меняя позицию в файловой системе.

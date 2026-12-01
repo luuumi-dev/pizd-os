@@ -24,7 +24,7 @@ fn help() {
     print("  ls [path]       list a directory\n");
     print("  cd [path]       change directory (default /mnt)\n");
     print("  pwd             print current directory\n");
-    print("  mkdir <path>    create a directory\n");
+    print("  mkdir <path>    create a directory\n  rm <path>       remove a file or empty directory\n");
     print("  cat <file>      print a file\n");
     print("  edit <file>     append lines, '.' saves\n");
     print("  run <file> [a]  start a program and wait for it\n");
@@ -260,6 +260,21 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                     print_errno(full, r);
                 } else {
                     print("created ");
+                    print(full);
+                    print("\n");
+                }
+            }
+            "rm" => {
+                let mut pbuf = [0u8; PATH_BUF];
+                let Some(full) = join(cwd_str, rest, &mut pbuf) else {
+                    print("rm: bad path\n");
+                    continue;
+                };
+                let r = unlink(full);
+                if r < 0 {
+                    print_errno(full, r);
+                } else {
+                    print("removed ");
                     print(full);
                     print("\n");
                 }

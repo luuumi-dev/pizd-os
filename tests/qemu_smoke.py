@@ -153,6 +153,7 @@ def main():
     filesystem_test()
     network_test()
     tui_test()
+    stack_guard_test()
 
 
 def filesystem_test():
@@ -295,6 +296,11 @@ def filesystem_test():
             assert b'saved /mnt/private/file.txt' in out, out
             assert b'mode 700' in vm.command('chmod 700 /mnt/private')
 
+            # Каталоги для матрицы прав: создание требует и записи, и поиска.
+            for name, mode in [('d666', '666'), ('d222', '222'), ('d333', '333'), ('d700', '700')]:
+                assert f'created /mnt/{name}'.encode() in vm.command(f'mkdir /mnt/{name}')
+                assert f'mode {mode}'.encode() in vm.command(f'chmod {mode} /mnt/{name}')
+
             vm.process.stdin.write(b'run ush.elf\n')
             vm.process.stdin.flush()
             vm.until(USH_PROMPT)
@@ -332,6 +338,12 @@ def filesystem_test():
             assert b'child: pid=' in out and b'counter=99' in out, out
             assert b'status=7' in out, out
             assert b'counter=1' in out, out
+            assert b'[exit 0]' in out, out
+            # Полный пользовательский контекст: регистры и SSE переживают fork.
+            out = vm.command('run uforkctx.elf')
+            assert b'parent: context ok' in out, out
+            assert b'child: context ok' in out, out
+            assert b'child status=7' in out, out
             assert b'[exit 0]' in out, out
             # Sequential reads through a descriptor: the file is larger than the
             # 512-byte buffer, so cat must continue from the updated offset.
@@ -376,6 +388,20 @@ def filesystem_test():
             assert b'permission denied' in out, out
             out = vm.command('cat /mnt/big.txt')
             assert b'line-01' in out, out
+
+            # Право записи без права поиска не позволяет создавать и удалять.
+            out = vm.command('mkdir /mnt/d666/x')
+            assert b'permission denied' in out, out
+            out = vm.command('mkdir /mnt/d222/x')
+            assert b'permission denied' in out, out
+            out = vm.command('mkdir /mnt/d700/x')
+            assert b'permission denied' in out, out
+            # 0333 — запись и поиск без чтения: создание разрешено.
+            out = vm.command('mkdir /mnt/d333/x')
+            assert b'created /mnt/d333/x' in out, out
+            out = vm.command('rm /mnt/d333/x')
+            assert b'removed' in out, out
+
             out = vm.command('su 0')
             assert b'operation not permitted' in out, out
             out = vm.command('ps')
@@ -490,6 +516,27 @@ def tui_test():
     finally:
         vm.close()
     print('PASS: ASCII TUI draws frames, switches tabs, dumps the screen, exits on Esc')
+
+
+def stack_guard_test():
+    vm = VM('stack-guard')
+    try:
+        vm.boot()
+        vm.to_kernel()
+        assert b'guards intact' in vm.command('stackcheck')
+        assert b'list intact' in vm.command('heapcheck')
+        # Намеренное переполнение стека обязано упереться в несмонтированную
+        # защитную страницу и дать диагностируемый double fault на IST-стеке,
+        # а не тихую порчу соседних объектов кучи.
+        vm.process.stdin.write(b'stackoverflow\n')
+        vm.process.stdin.flush()
+        out = vm.until(b'System halted')
+        assert b'[DOUBLE FAULT]' in out, out
+        assert b'CR2=0xffff8000' in out, out
+        assert b'[KERNEL PANIC]' not in out, out
+    finally:
+        vm.close()
+    print('PASS: kernel stack overflow hits the guard page and is reported as a double fault')
 
 
 if __name__ == '__main__':

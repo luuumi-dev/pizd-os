@@ -15,8 +15,11 @@ const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 const TIMEOUT_TICKS: u64 = 300;
 const WINDOW: u16 = 64240;
-/// Максимальный размер полезной нагрузки сегмента.
-pub const MSS: usize = 1460;
+/// Заголовок TCP без опций.
+pub const TCP_HEADER: usize = 20;
+/// Максимальный размер полезной нагрузки сегмента выводится из предела IP,
+/// а не задаётся отдельно: иначе TCP и IP расходятся в ограничениях.
+pub const MSS: usize = crate::net::MAX_IP_PAYLOAD - TCP_HEADER;
 /// Буфер принятых, но ещё не прочитанных данных.
 pub const RX_CAP: usize = 4096;
 
@@ -168,6 +171,40 @@ fn absorb(c: &mut Conn, data: &[u8]) -> usize {
     n
 }
 
+/// Учитывает сегмент: данные, FIN и подтверждение в одном месте.
+/// Возвращает true, если в буфер попали новые данные.
+fn ingest(c: &mut Conn, s: &Segment, frame: &[u8]) -> Result<bool, &'static str> {
+    let mut ack_needed = false;
+    let mut stored = false;
+
+    if s.payload_len > 0 {
+        if s.seq == c.ack {
+            let n = absorb(c, &frame[s.payload_at..s.payload_at + s.payload_len]);
+            if n < s.payload_len {
+                return Err("receive buffer full");
+            }
+            c.ack = c.ack.wrapping_add(s.payload_len as u32);
+            stored = true;
+            ack_needed = true;
+        } else {
+            // Повтор или сегмент не по порядку: повторяем подтверждение.
+            ack_needed = true;
+        }
+    }
+
+    // FIN занимает одну позицию в sequence space сразу после данных сегмента.
+    if s.flags & FIN != 0 && !c.fin && s.seq.wrapping_add(s.payload_len as u32) == c.ack {
+        c.ack = c.ack.wrapping_add(1);
+        c.fin = true;
+        ack_needed = true;
+    }
+
+    if ack_needed {
+        send_ack(c)?;
+    }
+    Ok(stored)
+}
+
 pub fn connect(dst: [u8; 4], port: u16, local_port: u16) -> Result<Conn, &'static str> {
     let mac = route_mac(dst)?;
     let mut c = Conn {
@@ -230,19 +267,7 @@ fn wait_ack(c: &mut Conn) -> Result<(), &'static str> {
         if s.flags & RST != 0 {
             return Err("connection reset");
         }
-        if s.payload_len > 0 && s.seq == c.ack {
-            let stored = absorb(c, &buf[s.payload_at..s.payload_at + s.payload_len]);
-            if stored < s.payload_len {
-                return Err("receive buffer full");
-            }
-            c.ack = s.seq.wrapping_add(s.payload_len as u32);
-            send_ack(c)?;
-        }
-        if s.flags & FIN != 0 {
-            c.ack = s.seq.wrapping_add(1);
-            send_ack(c)?;
-            c.fin = true;
-        }
+        ingest(c, &s, &buf)?;
         if s.flags & ACK != 0 && s.ack == c.seq {
             return Ok(());
         }
@@ -270,27 +295,21 @@ pub fn recv(c: &mut Conn, out: &mut [u8]) -> Result<usize, &'static str> {
         if s.flags & RST != 0 {
             return Err("connection reset");
         }
-        if s.payload_len > 0 {
-            if s.seq != c.ack {
-                // Не по порядку: подтверждаем то, что ждём, сегмент отбрасываем.
-                send_ack(c)?;
-                continue;
-            }
-            let stored = absorb(c, &buf[s.payload_at..s.payload_at + s.payload_len]);
-            if stored < s.payload_len {
-                return Err("receive buffer full");
-            }
-            c.ack = s.seq.wrapping_add(s.payload_len as u32);
-            send_ack(c)?;
+        let stored = ingest(c, &s, &buf)?;
+        if stored {
             let n = (c.rx_len - c.rx_pos).min(out.len());
             out[..n].copy_from_slice(&c.rx[c.rx_pos..c.rx_pos + n]);
             c.rx_pos += n;
             return Ok(n);
         }
-        if s.flags & FIN != 0 {
-            c.ack = s.seq.wrapping_add(1);
-            send_ack(c)?;
-            c.fin = true;
+        if c.fin {
+            // Данных больше нет: сначала отдаём накопленное, потом EOF.
+            if c.rx_pos < c.rx_len {
+                let n = (c.rx_len - c.rx_pos).min(out.len());
+                out[..n].copy_from_slice(&c.rx[c.rx_pos..c.rx_pos + n]);
+                c.rx_pos += n;
+                return Ok(n);
+            }
             return Ok(0);
         }
     }

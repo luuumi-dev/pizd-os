@@ -1,4 +1,5 @@
 use crate::kernel::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const PAGE_SIZE: usize = 4096;
 const MAX_MEM_MB: usize = crate::sysconf::PMM_MAX_MB;
@@ -47,6 +48,9 @@ impl PmmState {
 
 static PMM: IrqSpinLock<PmmState> = IrqSpinLock::new(PmmState::new());
 
+/// Сколько физической памяти реально сообщил загрузчик (КиБ).
+static PHYSICAL_KB: AtomicUsize = AtomicUsize::new(0);
+
 #[repr(C, packed)]
 struct MultibootInfo {
     flags: u32,
@@ -85,6 +89,7 @@ pub fn init(mb_info_addr: u64) {
     pmm.total_frames = MAX_FRAMES;
     pmm.used_frames = MAX_FRAMES;
 
+    let mut physical_kb = 0usize;
     unsafe {
         if mb_info_addr != 0 {
             let mb = &*(mb_info_addr as *const MultibootInfo);
@@ -94,6 +99,7 @@ pub fn init(mb_info_addr: u64) {
                 while cur < end {
                     let entry = &*(cur as *const MmapEntry);
                     if entry.typ == 1 {
+                        physical_kb = physical_kb.saturating_add((entry.len / 1024) as usize);
                         // Only whole pages inside a usable region may be allocated.
                         for f in usable_frames(entry.addr, entry.len) {
                             pmm.mark_free(f);
@@ -104,6 +110,7 @@ pub fn init(mb_info_addr: u64) {
             }
         }
 
+        PHYSICAL_KB.store(physical_kb, Ordering::Relaxed);
         let kend = (&raw const _kernel_end) as usize;
         let reserved_frames = (kend + PAGE_SIZE - 1) / PAGE_SIZE;
         for f in 0..reserved_frames {
@@ -157,6 +164,31 @@ pub fn alloc_contiguous(count: usize) -> Option<u64> {
 pub fn free_frame(addr: u64) {
     let mut pmm = PMM.lock();
     pmm.mark_free((addr as usize) / PAGE_SIZE);
+}
+
+/// Достоверная картина памяти: физическая, управляемая аллокатором, свободная.
+pub struct MemInfo {
+    /// Сколько памяти сообщил загрузчик.
+    pub physical_kb: usize,
+    /// Сколько страниц реально ведёт аллокатор (ограничено PMM_MAX_MB).
+    pub managed_kb: usize,
+    /// Свободные страницы.
+    pub free_kb: usize,
+    /// Предел аллокатора из system.toml.
+    pub cap_kb: usize,
+}
+
+pub fn meminfo() -> MemInfo {
+    let pmm = PMM.lock();
+    MemInfo {
+        physical_kb: PHYSICAL_KB.load(Ordering::Relaxed),
+        // Управляемая память — то, что аллокатор реально может отдать:
+        // не больше физической и не больше настроенного предела.
+        managed_kb: ((pmm.total_frames * PAGE_SIZE) / 1024)
+            .min(PHYSICAL_KB.load(Ordering::Relaxed)),
+        free_kb: ((pmm.total_frames - pmm.used_frames) * PAGE_SIZE) / 1024,
+        cap_kb: crate::sysconf::PMM_MAX_MB * 1024,
+    }
 }
 
 pub fn stats() -> (usize, usize) {

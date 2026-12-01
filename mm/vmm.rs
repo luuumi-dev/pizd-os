@@ -9,6 +9,11 @@ pub const PAGE_USER: u64 = 1 << 2;
 pub const PAGE_HUGE: u64 = 1 << 7;
 pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
 
+/// Окно ядра для стеков задач: отдельные виртуальные адреса, чтобы под стеком
+/// оставалась реально несмонтированная защитная страница.
+pub const KSTACK_WINDOW: u64 = 0xFFFF_8000_0000_0000;
+const KSTACK_PML4_INDEX: usize = 256;
+
 pub const USER_BASE: u64 = 0x4000_0000;
 pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 
@@ -71,6 +76,87 @@ pub fn kernel_pml4() -> u64 {
     KERNEL_PML4.load(Ordering::Relaxed)
 }
 
+/// Готовит общее окно стеков в PML4 ядра. Все адресные пространства получают
+/// эту запись целиком, поэтому отображения стеков видны везде.
+fn init_kstack_window(kernel_pml4_phys: u64) -> bool {
+    unsafe {
+        let pml4 = phys_to_table(kernel_pml4_phys & ADDR_MASK);
+        if (pml4.entries[KSTACK_PML4_INDEX] & PAGE_PRESENT) != 0 {
+            return true;
+        }
+        let Some(pdpt) = pmm::alloc_frame() else {
+            return false;
+        };
+        let table = phys_to_table(pdpt);
+        table.entries.fill(0);
+        pml4.entries[KSTACK_PML4_INDEX] =
+            (pdpt & ADDR_MASK) | PAGE_PRESENT | PAGE_WRITABLE;
+        true
+    }
+}
+
+/// Отображает страницу в окне стеков ядра.
+pub fn map_kernel_va(virt: u64, phys: u64) -> Result<(), VmmError> {
+    if (virt & 0xFFF) != 0 || (phys & 0xFFF) != 0 {
+        return Err(VmmError::UnalignedAddress);
+    }
+    if virt < KSTACK_WINDOW {
+        return Err(VmmError::NotUserRange);
+    }
+    let _guard = VMM_LOCK.lock();
+    unsafe {
+        let pml4 = phys_to_table(kernel_pml4() & ADDR_MASK);
+        let pdpt = get_or_alloc_table(&mut pml4.entries[KSTACK_PML4_INDEX], false)?;
+        let pd = get_or_alloc_table(&mut pdpt.entries[pdpt_index(virt)], false)?;
+        let pt = get_or_alloc_table(&mut pd.entries[pd_index(virt)], false)?;
+        let pte = &mut pt.entries[pt_index(virt)];
+        if (*pte & PAGE_PRESENT) != 0 {
+            return Err(VmmError::AlreadyMapped);
+        }
+        *pte = (phys & ADDR_MASK) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE;
+        if (read_cr3() & ADDR_MASK) == kernel_pml4() {
+            invlpg(virt);
+        }
+    }
+    Ok(())
+}
+
+/// Снимает отображение страницы окна стеков.
+pub fn unmap_kernel_va(virt: u64) -> Option<u64> {
+    if (virt & 0xFFF) != 0 || virt < KSTACK_WINDOW {
+        return None;
+    }
+    let _guard = VMM_LOCK.lock();
+    unsafe {
+        let pml4 = phys_to_table(kernel_pml4() & ADDR_MASK);
+        let e4 = pml4.entries[KSTACK_PML4_INDEX];
+        if (e4 & PAGE_PRESENT) == 0 {
+            return None;
+        }
+        let pdpt = phys_to_table(e4 & ADDR_MASK);
+        let e3 = pdpt.entries[pdpt_index(virt)];
+        if (e3 & PAGE_PRESENT) == 0 || (e3 & PAGE_HUGE) != 0 {
+            return None;
+        }
+        let pd = phys_to_table(e3 & ADDR_MASK);
+        let e2 = pd.entries[pd_index(virt)];
+        if (e2 & PAGE_PRESENT) == 0 || (e2 & PAGE_HUGE) != 0 {
+            return None;
+        }
+        let pt = phys_to_table(e2 & ADDR_MASK);
+        let pte = &mut pt.entries[pt_index(virt)];
+        if (*pte & PAGE_PRESENT) == 0 {
+            return None;
+        }
+        let phys = *pte & ADDR_MASK;
+        *pte = 0;
+        if (read_cr3() & ADDR_MASK) == kernel_pml4() {
+            invlpg(virt);
+        }
+        Some(phys)
+    }
+}
+
 pub fn init() {
     unsafe {
         KERNEL_PML4.store(read_cr3() & ADDR_MASK, Ordering::Relaxed);
@@ -85,6 +171,10 @@ pub fn init() {
         }
     }
     assert!(!crate::sysconf::NX_ENFORCE || nx_supported(), "NX protection required by system.toml but unsupported by CPU");
+    assert!(
+        init_kstack_window(kernel_pml4()),
+        "vmm: cannot create the kernel stack window"
+    );
 }
 
 fn sanitize_flags(flags: u64) -> u64 {
@@ -245,6 +335,8 @@ pub fn create_user_pml4() -> Option<u64> {
         // PML4[0] needs USER=1 so CPU can walk PDPT[1..] for user pages at >= 1GiB;
         // kernel protection is enforced by PDPT[0] having USER=0.
         new_pml4.entries[0] = (new_pdpt_phys & ADDR_MASK) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+        // Окно стеков ядра общее для всех адресных пространств.
+        new_pml4.entries[KSTACK_PML4_INDEX] = k_pml4.entries[KSTACK_PML4_INDEX];
     }
     Some(new_pml4_phys)
 }
@@ -271,6 +363,8 @@ pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
         dst_pdpt.entries.fill(0);
 
         let src = phys_to_table(src_pml4 & ADDR_MASK);
+        // Окно стеков ядра общее, а не копия.
+        dst_pml4.entries[KSTACK_PML4_INDEX] = src.entries[KSTACK_PML4_INDEX];
         let src_pdpt_entry = src.entries[0];
         if (src_pdpt_entry & PAGE_PRESENT) == 0 {
             pmm::free_frame(new_pdpt);
@@ -419,6 +513,10 @@ pub fn destroy_user_pml4(pml4_phys: u64) {
         }
         let pml4 = phys_to_table(pml4_phys & ADDR_MASK);
         for i4 in 0..512 {
+            // Окно стеков ядра общее: освобождать его вместе с процессом нельзя.
+            if i4 == KSTACK_PML4_INDEX {
+                continue;
+            }
             let e4 = pml4.entries[i4];
             if (e4 & PAGE_PRESENT) == 0 {
                 continue;

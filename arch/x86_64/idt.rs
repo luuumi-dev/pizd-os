@@ -29,9 +29,13 @@ impl IdtEntry {
     }
 
     fn set(&mut self, handler: u64, type_attr: u8) {
+        self.set_with_ist(handler, type_attr, 0);
+    }
+
+    fn set_with_ist(&mut self, handler: u64, type_attr: u8, ist: u8) {
         self.offset_low = (handler & 0xFFFF) as u16;
         self.selector = 0x08; // 64-bit kernel CS
-        self.ist = 0;
+        self.ist = ist & 0x7;
         self.type_attr = type_attr;
         self.offset_mid = ((handler >> 16) & 0xFFFF) as u16;
         self.offset_high = ((handler >> 32) & 0xFFFF_FFFF) as u32;
@@ -89,7 +93,9 @@ pub fn init() {
             isr16, isr17, isr18, isr19, isr20, isr21,
         ];
         for (i, &f) in stubs.iter().enumerate() {
-            IDT[i].set(f as *const () as u64, 0x8E);
+            // Double fault получает отдельный стек IST1: обычный может быть испорчен.
+            let ist = if i == 8 { 1 } else { 0 };
+            IDT[i].set_with_ist(f as *const () as u64, 0x8E, ist);
         }
         IDT[32].set(isr32 as *const () as u64, 0x8E);
         IDT[33].set(isr33 as *const () as u64, 0x8E);
@@ -263,6 +269,14 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         rflags: tf.rflags,
                         cs: tf.cs,
                         ss: tf.ss,
+                        rdi: tf.rdi,
+                        rsi: tf.rsi,
+                        rdx: tf.rdx,
+                        rcx: tf.rcx,
+                        r8: tf.r8,
+                        r9: tf.r9,
+                        r10: tf.r10,
+                        r11: tf.r11,
                         rbp: tf.rbp,
                         rbx: tf.rbx,
                         r12: tf.r12,
@@ -270,7 +284,11 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         r14: tf.r14,
                         r15: tf.r15,
                     };
-                    match sched::fork_from(ctx, new_cr3) {
+                    // isr_common сохраняет FP-состояние на 512 байт ниже кадра,
+                    // выровненного по 16: ребёнок должен получить его копию.
+                    let fx_ptr = ((tf as *const TrapFrame as usize) & !0xF).wrapping_sub(512);
+                    let fx_state = unsafe { &*(fx_ptr as *const [u8; 512]) };
+                    match sched::fork_from(ctx, new_cr3, fx_state) {
                         Some((pid, slot)) => {
                             crate::kernel::vfs::fork_task(sched::current_slot(), slot);
                             tf.rax = pid as u64;
@@ -458,6 +476,17 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     }
                     sched::set_current_gid(gid);
                     tf.rax = 0;
+                }
+                abi::SYS_UNLINK => {
+                    // SYS_UNLINK(path, path_len) — через общий слой с проверками.
+                    let Some(path) = user_path(tf.rdi, tf.rsi) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    tf.rax = match crate::fs::path::remove(path) {
+                        Ok(()) => 0,
+                        Err(e) => fs_errno(e),
+                    };
                 }
                 abi::SYS_CHMOD => {
                     // SYS_CHMOD(path, path_len, mode) — владелец или root
@@ -650,16 +679,28 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         tf.rax = (-14i64) as u64;
                         return;
                     };
-                    let Some(inner) = crate::fs::path::disk_path(path) else {
-                        tf.rax = (-22i64) as u64;
-                        return;
-                    };
-                    tf.rax = match crate::fs::diskfs::mkdir(inner) {
+                    // Общий путь, а не diskfs напрямую: иначе проверки прав
+                    // родительского каталога обходятся.
+                    tf.rax = match crate::fs::path::mkdir(path) {
                         Ok(()) => 0,
                         Err(e) => fs_errno(e),
                     };
                 }
                 _ => tf.rax = (-38i64) as u64, // -ENOSYS
+            }
+        }
+        8 => {
+            // Double fault: диагностируем и останавливаемся, не пытаясь продолжить.
+            let cr2 = unsafe { read_cr2() };
+            crate::eprintk!(
+                "\n[DOUBLE FAULT] RIP=0x{:016x} RSP=0x{:016x} CR2=0x{:016x}\nSystem halted.\n",
+                tf.rip, tf.rsp, cr2
+            );
+            loop {
+                unsafe {
+                    crate::arch::x86_64::io::cli();
+                    crate::arch::x86_64::io::hlt();
+                }
             }
         }
         v if v < 32 => {

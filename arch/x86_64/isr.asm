@@ -116,9 +116,21 @@ switch_to:
     ret
 
 ; Возврат в user mode для процесса, созданного fork.
-; Кадр iretq уже лежит на стеке; rax=0 — значение, которое увидит ребёнок.
+; На стеке: FP-состояние (512 байт), затем rdi,rsi,rdx,rcx,r8..r11, затем кадр iretq.
+; rax=0 — значение, которое увидит ребёнок.
 global fork_return
 fork_return:
+    fxrstor64 [rsp]
+    add rsp, 512
+    add rsp, 8          ; выравнивающее слово перед регистрами
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop r8
+    pop r9
+    pop r10
+    pop r11
     xor eax, eax
     iretq
 

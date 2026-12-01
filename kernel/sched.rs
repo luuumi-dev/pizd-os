@@ -1,21 +1,20 @@
 use crate::arch::x86_64::{gdt, io, io::sti};
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::kernel::sync::{without_interrupts, IrqSpinLock};
+use crate::kernel::kstack;
 use crate::mm::{kmalloc::{kfree, kmalloc}, vmm};
 
 const MAX_TASKS: usize = 8;
 /// Метка в начале стека задачи: переполнение вниз её затирает.
 const STACK_MAGIC: u64 = 0x5354_4143_4B5F_4F4B; // "STACK_OK"
 
-unsafe fn arm_stack_guard(base: *mut u8) {
-    if !base.is_null() {
-        (base as *mut u64).write_volatile(STACK_MAGIC);
-    }
+unsafe fn arm_stack_guard(slot: usize) {
+    (kstack::canary_addr(slot) as *mut u64).write_volatile(STACK_MAGIC);
 }
 const NAME_MAX: usize = 16;
-// Стек задачи. Сетевой путь держит несколько буферов по 1.5-2 КиБ вложенно,
-// поэтому 16 КиБ не хватало: переполнение затирало соседний блок кучи.
-const STACK_SIZE: usize = 32768;
+// Стеки задач живут в отдельном окне ядра с защитной страницей (kernel/kstack.rs).
+// Размер задаётся там: 32 КиБ, потому что сетевой путь держит несколько буферов
+// по 1.5-2 КиБ вложенно.
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum TaskState {
@@ -35,8 +34,10 @@ pub struct TaskStruct {
     pub state: TaskState,
     pub rsp: u64,
     pub cr3: u64,
-    pub kstack_base: *mut u8,
+    /// Виртуальная база окна стека (сторожевая метка на +4096).
+    pub kstack_base: u64,
     pub kstack_top: u64,
+    pub kstack_slot: usize,
     pub ticks: u64,
     /// Код завершения, читается wait_for() до освобождения слота.
     pub exit_code: i64,
@@ -63,8 +64,9 @@ impl TaskStruct {
             state: TaskState::Unused,
             rsp: 0,
             cr3: 0,
-            kstack_base: core::ptr::null_mut(),
+            kstack_base: 0,
             kstack_top: 0,
+            kstack_slot: usize::MAX,
             ticks: 0,
             exit_code: 0,
             uid: 0,
@@ -172,6 +174,14 @@ pub struct UserContext {
     pub rflags: u64,
     pub cs: u64,
     pub ss: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
     pub rbp: u64,
     pub rbx: u64,
     pub r12: u64,
@@ -223,8 +233,9 @@ pub fn init() {
         state: TaskState::Running,
         rsp: 0,
         cr3: kcr3,
-        kstack_base: core::ptr::null_mut(),
+        kstack_base: 0,
         kstack_top: 0,
+        kstack_slot: usize::MAX,
         ticks: 0,
         exit_code: 0,
         uid: 0,
@@ -238,18 +249,18 @@ pub fn init() {
     s.enabled = true;
 }
 
-fn alloc_slot_and_reap(s: &mut SchedState) -> Option<(usize, *mut u8, u64)> {
+fn alloc_slot_and_reap(s: &mut SchedState) -> Option<(usize, usize, u64)> {
     for i in 1..MAX_TASKS {
         if s.tasks[i].state == TaskState::Dead {
-            let old_stack = s.tasks[i].kstack_base;
+            let old_slot = s.tasks[i].kstack_slot;
             let old_cr3 = s.tasks[i].cr3;
             s.tasks[i] = TaskStruct::empty();
-            return Some((i, old_stack, old_cr3));
+            return Some((i, old_slot, old_cr3));
         }
     }
     for i in 1..MAX_TASKS {
         if s.tasks[i].state == TaskState::Unused {
-            return Some((i, core::ptr::null_mut(), 0));
+            return Some((i, usize::MAX, 0));
         }
     }
     None
@@ -267,20 +278,20 @@ pub fn reap_dead() {
                         p.pid == task.parent && matches!(p.state, TaskState::Running | TaskState::Ready)
                     });
                 if task.state == TaskState::Dead || orphan {
-                    let old_stack = task.kstack_base;
+                    let old_slot = task.kstack_slot;
                     let old_cr3 = task.cr3;
                     s.tasks[i] = TaskStruct::empty();
-                    found = Some((i, old_stack, old_cr3));
+                    found = Some((i, old_slot, old_cr3));
                     break;
                 }
             }
             found
         };
         match reaped {
-            Some((slot, stk, cr3)) => {
+            Some((slot, stack_slot, cr3)) => {
                 crate::kernel::vfs::close_all(slot);
-                if !stk.is_null() {
-                    kfree(stk);
+                if stack_slot != usize::MAX {
+                    kstack::free(stack_slot);
                 }
                 if cr3 != 0 && cr3 != vmm::kernel_pml4() {
                     vmm::destroy_user_pml4(cr3);
@@ -293,13 +304,10 @@ pub fn reap_dead() {
 
 pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
     let parent = current_pid();
-    let stack_base = kmalloc(STACK_SIZE);
-    if stack_base.is_null() {
+    let Some((stack_base, kstack_top, stack_slot)) = kstack::alloc() else {
         return None;
-    }
-    unsafe { arm_stack_guard(stack_base); }
-
-    let kstack_top = ((stack_base as u64) + (STACK_SIZE as u64)) & !0xF;
+    };
+    unsafe { arm_stack_guard(stack_slot); }
     let mut sp = kstack_top - 8;
 
     unsafe {
@@ -319,13 +327,13 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
     }
 
     let kcr3 = vmm::kernel_pml4();
-    let mut old_reap = core::ptr::null_mut();
+    let mut old_slot = usize::MAX;
     let mut old_cr3 = 0u64;
     let mut new_slot = None;
     let pid_opt = {
         let mut s = SCHED.lock();
         if let Some((i, reap, cr3)) = alloc_slot_and_reap(&mut s) {
-            old_reap = reap;
+            old_slot = reap;
             old_cr3 = cr3;
             new_slot = Some(i);
             let pid = s.next_pid;
@@ -339,6 +347,7 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
                 cr3: kcr3,
                 kstack_base: stack_base,
                 kstack_top,
+                kstack_slot: stack_slot,
                 ticks: 0,
                 exit_code: 0,
                 uid: 0,
@@ -353,14 +362,14 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
             None
         }
     };
-    if !old_reap.is_null() {
-        kfree(old_reap);
+    if old_slot != usize::MAX {
+        kstack::free(old_slot);
     }
     if old_cr3 != 0 && old_cr3 != kcr3 {
         vmm::destroy_user_pml4(old_cr3);
     }
     if pid_opt.is_none() {
-        kfree(stack_base);
+        kstack::free(stack_slot);
     } else if let Some(slot) = new_slot {
         crate::kernel::vfs::init_task(slot);
     }
@@ -376,13 +385,10 @@ pub fn spawn_user(
     argv: u64,
 ) -> Option<u32> {
     let parent = current_pid();
-    let stack_base = kmalloc(STACK_SIZE);
-    if stack_base.is_null() {
+    let Some((stack_base, kstack_top, stack_slot)) = kstack::alloc() else {
         return None;
-    }
-    unsafe { arm_stack_guard(stack_base); }
-
-    let kstack_top = ((stack_base as u64) + (STACK_SIZE as u64)) & !0xF;
+    };
+    unsafe { arm_stack_guard(stack_slot); }
     let mut sp = kstack_top - 8;
 
     unsafe {
@@ -401,13 +407,13 @@ pub fn spawn_user(
         push(&mut sp, argv);      // r15
     }
 
-    let mut old_reap = core::ptr::null_mut();
+    let mut old_slot = usize::MAX;
     let mut old_cr3 = 0u64;
     let mut new_slot = None;
     let pid_opt = {
         let mut s = SCHED.lock();
         if let Some((i, reap, cr3)) = alloc_slot_and_reap(&mut s) {
-            old_reap = reap;
+            old_slot = reap;
             old_cr3 = cr3;
             new_slot = Some(i);
             let pid = s.next_pid;
@@ -421,6 +427,7 @@ pub fn spawn_user(
                 cr3: pml4_phys,
                 kstack_base: stack_base,
                 kstack_top,
+                kstack_slot: stack_slot,
                 ticks: 0,
                 exit_code: 0,
                 uid: 0,
@@ -435,14 +442,14 @@ pub fn spawn_user(
             None
         }
     };
-    if !old_reap.is_null() {
-        kfree(old_reap);
+    if old_slot != usize::MAX {
+        kstack::free(old_slot);
     }
     if old_cr3 != 0 && old_cr3 != vmm::kernel_pml4() {
         vmm::destroy_user_pml4(old_cr3);
     }
     if pid_opt.is_none() {
-        kfree(stack_base);
+        kstack::free(stack_slot);
     } else if let Some(slot) = new_slot {
         crate::kernel::vfs::init_task(slot);
     }
@@ -451,46 +458,62 @@ pub fn spawn_user(
 
 /// Создаёт процесс-копию: собственный kstack с кадром switch_to + iretq,
 /// отдельное (уже склонированное) адресное пространство.
-pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
+pub fn fork_from(
+    context: UserContext,
+    pml4_phys: u64,
+    fx_state: &[u8; 512],
+) -> Option<(u32, usize)> {
     let parent = current_pid();
     let uid = current_uid();
     let gid = current_gid();
 
-    let stack_base = kmalloc(STACK_SIZE);
-    if stack_base.is_null() {
+    let Some((stack_base, kstack_top, stack_slot)) = kstack::alloc() else {
         return None;
-    }
-    unsafe { arm_stack_guard(stack_base); }
-    let kstack_top = ((stack_base as u64) + (STACK_SIZE as u64)) & !0xF;
+    };
+    unsafe { arm_stack_guard(stack_slot); }
     let mut sp = kstack_top;
     unsafe {
-        let mut push = |val: u64| {
-            sp -= 8;
-            *(sp as *mut u64) = val;
+        let push = |sp: &mut u64, val: u64| {
+            *sp -= 8;
+            *(*sp as *mut u64) = val;
         };
-        // Порядок обратен pop'ам switch_to: сначала кадр iretq (старшие адреса),
-        // затем адрес возврата, затем регистры rbp..r15 — r15 окажется младшим.
-        push(context.ss);
-        push(context.rsp);
-        push(context.rflags);
-        push(context.cs);
-        push(context.rip);
-        push(fork_return as *const () as u64);
-        push(context.rbp);
-        push(context.rbx);
-        push(context.r12);
-        push(context.r13);
-        push(context.r14);
-        push(context.r15);
+        // Порядок обратен тому, что снимает код возврата:
+        // switch_to снимает r15..rbp и делает ret на fork_return;
+        // fork_return восстанавливает FP-состояние, затем rdi..r11 и делает iretq.
+        push(&mut sp, context.ss);
+        push(&mut sp, context.rsp);
+        push(&mut sp, context.rflags);
+        push(&mut sp, context.cs);
+        push(&mut sp, context.rip);
+        push(&mut sp, context.r11);
+        push(&mut sp, context.r10);
+        push(&mut sp, context.r9);
+        push(&mut sp, context.r8);
+        push(&mut sp, context.rcx);
+        push(&mut sp, context.rdx);
+        push(&mut sp, context.rsi);
+        push(&mut sp, context.rdi);
+        // 13 значений выше дают 104 байта; добавляем выравнивающее слово,
+        // чтобы FP-область легла ровно на 16-байтовую границу без разрыва.
+        push(&mut sp, 0);
+        sp -= 512;
+        core::ptr::copy_nonoverlapping(fx_state.as_ptr(), sp as *mut u8, 512);
+        push(&mut sp, fork_return as *const () as u64);
+        push(&mut sp, context.rbp);
+        push(&mut sp, context.rbx);
+        push(&mut sp, context.r12);
+        push(&mut sp, context.r13);
+        push(&mut sp, context.r14);
+        push(&mut sp, context.r15);
     }
 
-    let mut old_reap = core::ptr::null_mut();
+    let mut old_slot = usize::MAX;
     let mut old_cr3 = 0u64;
     let mut new_slot = None;
     let pid_opt = {
         let mut s = SCHED.lock();
         if let Some((i, reap, cr3)) = alloc_slot_and_reap(&mut s) {
-            old_reap = reap;
+            old_slot = reap;
             old_cr3 = cr3;
             new_slot = Some(i);
             let pid = s.next_pid;
@@ -504,6 +527,7 @@ pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
                 cr3: pml4_phys,
                 kstack_base: stack_base,
                 kstack_top,
+                kstack_slot: stack_slot,
                 ticks: 0,
                 exit_code: 0,
                 uid,
@@ -519,8 +543,8 @@ pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
         }
     };
 
-    if !old_reap.is_null() {
-        kfree(old_reap);
+    if old_slot != usize::MAX {
+        kstack::free(old_slot);
     }
     if old_cr3 != 0 && old_cr3 != vmm::kernel_pml4() {
         vmm::destroy_user_pml4(old_cr3);
@@ -528,7 +552,7 @@ pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
     match (pid_opt, new_slot) {
         (Some(pid), Some(slot)) => Some((pid, slot)),
         _ => {
-            kfree(stack_base);
+            kstack::free(stack_slot);
             None
         }
     }
@@ -648,11 +672,12 @@ pub fn check_stacks() -> Result<usize, u32> {
     let s = SCHED.lock();
     let mut checked = 0usize;
     for task in s.tasks.iter() {
-        if task.kstack_base.is_null() || task.state == TaskState::Unused {
+        if task.kstack_slot == usize::MAX || task.state == TaskState::Unused {
             continue;
         }
         checked += 1;
-        let magic = unsafe { (task.kstack_base as *const u64).read_volatile() };
+        let magic =
+            unsafe { (kstack::canary_addr(task.kstack_slot) as *const u64).read_volatile() };
         if magic != STACK_MAGIC {
             return Err(task.pid);
         }

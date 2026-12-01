@@ -53,6 +53,17 @@ fn core_calls_are_documented_in_the_table() {
 }
 
 #[test]
+fn reserved_matches_unimplemented() {
+    for spec in SYSCALLS {
+        assert_eq!(
+            spec.reserved, !spec.implemented,
+            "{}: reserved must mirror implemented",
+            spec.name
+        );
+    }
+}
+
+#[test]
 fn abi_version_is_declared() {
     assert!(ABI_VERSION >= 1);
 }

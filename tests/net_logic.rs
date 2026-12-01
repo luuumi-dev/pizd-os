@@ -48,12 +48,20 @@ static SENT: AtomicU64 = AtomicU64::new(0);
 static DATA_SENT: AtomicU64 = AtomicU64::new(0);
 /// Ожидаемый seq сервера: после SYN-ACK он равен 1001.
 static SERVER_SEQ: AtomicU64 = AtomicU64::new(1000);
+/// Сколько байт данных мы отправили суммарно.
+static DATA_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Приложить ли FIN к следующему ACK.
+static PENDING_FIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Максимум полезной нагрузки IP: совпадает с net::MAX_IP_PAYLOAD.
+const IP_LIMIT: usize = 1500 - 20;
 
 #[path = "../net/tcp.rs"]
 pub mod tcp_impl;
 
 pub mod net {
     pub const OUR_IP: [u8; 4] = [10, 0, 2, 15];
+    pub const MAX_IP_PAYLOAD: usize = 1500 - 20;
 
     pub fn route_mac(_: [u8; 4]) -> Result<[u8; 6], &'static str> {
         Ok([0x52, 0x54, 0, 0, 0, 1])
@@ -74,10 +82,15 @@ pub mod net {
         let sport = [segment[0], segment[1]];
         let dport = [segment[2], segment[3]];
         let seq = u32::from_be_bytes([segment[4], segment[5], segment[6], segment[7]]);
+        // Транспорт ведёт себя как настоящий IP: слишком длинный пакет отвергается.
+        if segment.len() > super::IP_LIMIT {
+            return Err("payload too large");
+        }
         let flags = segment[13];
         let payload_len = segment.len() - 20;
         if payload_len > 0 {
             super::DATA_SENT.fetch_add(1, Ordering::SeqCst);
+            super::DATA_BYTES.fetch_add(payload_len as u64, Ordering::SeqCst);
         }
 
         let mut reply = vec![0u8; 20];
@@ -103,13 +116,15 @@ pub mod net {
                 core::mem::take(&mut *pending)
             };
             let server_seq = super::SERVER_SEQ.load(Ordering::SeqCst) as u32;
+            let fin = super::PENDING_FIN.swap(false, Ordering::SeqCst);
+            let advance = payload.len() as u32 + if fin { 1 } else { 0 };
             super::SERVER_SEQ.store(
-                server_seq.wrapping_add(payload.len() as u32) as u64,
+                server_seq.wrapping_add(advance) as u64,
                 Ordering::SeqCst,
             );
             reply[4..8].copy_from_slice(&server_seq.to_be_bytes());
             reply[8..12].copy_from_slice(&(seq.wrapping_add(payload_len as u32)).to_be_bytes());
-            reply[13] = 0x10;
+            reply[13] = 0x10 | if fin { 0x01 } else { 0 };
             reply.extend_from_slice(&payload);
         } else {
             // Чистый ACK: ответа не требуется.
@@ -139,6 +154,25 @@ fn clear_network() {
     INCOMING.lock().unwrap().clear();
     PENDING_PAYLOAD.lock().unwrap().clear();
     SERVER_SEQ.store(1000, Ordering::SeqCst);
+    DATA_BYTES.store(0, Ordering::SeqCst);
+    PENDING_FIN.store(false, Ordering::SeqCst);
+}
+
+/// Кладёт в очередь сегмент от сервера.
+fn push_segment(conn: &tcp::Conn, seq: u32, flags: u8, payload: &[u8]) {
+    let mut seg = vec![0u8; 20 + payload.len()];
+    seg[0..2].copy_from_slice(&conn.remote_port.to_be_bytes());
+    seg[2..4].copy_from_slice(&conn.local_port.to_be_bytes());
+    seg[4..8].copy_from_slice(&seq.to_be_bytes());
+    seg[8..12].copy_from_slice(&conn.seq.to_be_bytes());
+    seg[12] = 5 << 4;
+    seg[13] = flags;
+    seg[20..].copy_from_slice(payload);
+    INCOMING.lock().unwrap().push_back(seg);
+}
+
+fn server_seq() -> u32 {
+    SERVER_SEQ.load(Ordering::SeqCst) as u32
 }
 
 #[test]
@@ -203,4 +237,93 @@ fn reused_socket_slot_has_no_stale_connection() {
     // Без connect отправка обязана сообщать отсутствие соединения.
     let err = socket::send(again, b"").err();
     assert_eq!(err, Some("socket not connected"));
+}
+
+#[test]
+fn payload_with_fin_yields_data_then_eof() {
+    clear_network();
+    let mut conn = tcp::connect([10, 0, 2, 2], 80, 41010).expect("handshake");
+    let seq = server_seq();
+    push_segment(&conn, seq, 0x19, b"abc"); // FIN|PSH|ACK
+    let mut out = [0u8; 8];
+    assert_eq!(tcp::recv(&mut conn, &mut out).unwrap(), 3);
+    assert_eq!(&out[..3], b"abc");
+    // Следующее чтение — EOF, а не таймаут.
+    assert_eq!(tcp::recv(&mut conn, &mut out).unwrap(), 0);
+}
+
+#[test]
+fn clean_fin_returns_eof() {
+    clear_network();
+    let mut conn = tcp::connect([10, 0, 2, 2], 80, 41011).expect("handshake");
+    let seq = server_seq();
+    push_segment(&conn, seq, 0x11, b""); // FIN|ACK
+    let mut out = [0u8; 8];
+    assert_eq!(tcp::recv(&mut conn, &mut out).unwrap(), 0);
+    // Повторное чтение после EOF тоже 0, без ожидания.
+    assert_eq!(tcp::recv(&mut conn, &mut out).unwrap(), 0);
+}
+
+#[test]
+fn duplicate_segment_does_not_duplicate_data() {
+    clear_network();
+    let mut conn = tcp::connect([10, 0, 2, 2], 80, 41012).expect("handshake");
+    let seq = server_seq();
+    push_segment(&conn, seq, 0x18, b"abc");
+    push_segment(&conn, seq, 0x18, b"abc"); // повтор
+    push_segment(&conn, seq + 3, 0x11, b""); // FIN
+    let mut out = [0u8; 8];
+    assert_eq!(tcp::recv(&mut conn, &mut out).unwrap(), 3);
+    assert_eq!(&out[..3], b"abc");
+    assert_eq!(tcp::recv(&mut conn, &mut out).unwrap(), 0);
+}
+
+#[test]
+fn small_buffers_drain_all_data_before_eof() {
+    clear_network();
+    let mut conn = tcp::connect([10, 0, 2, 2], 80, 41013).expect("handshake");
+    let seq = server_seq();
+    push_segment(&conn, seq, 0x19, b"abcdef");
+    let mut collected = [0u8; 6];
+    let mut got = 0usize;
+    loop {
+        let mut out = [0u8; 2];
+        let n = tcp::recv(&mut conn, &mut out).unwrap();
+        if n == 0 {
+            break;
+        }
+        collected[got..got + n].copy_from_slice(&out[..n]);
+        got += n;
+    }
+    assert_eq!(got, 6);
+    assert_eq!(&collected, b"abcdef");
+}
+
+#[test]
+fn ack_with_payload_and_fin_during_send() {
+    clear_network();
+    let mut conn = tcp::connect([10, 0, 2, 2], 80, 41014).expect("handshake");
+    *PENDING_PAYLOAD.lock().unwrap() = b"hi".to_vec();
+    PENDING_FIN.store(true, Ordering::SeqCst);
+    tcp::send(&mut conn, b"x").expect("send");
+    let mut out = [0u8; 8];
+    assert_eq!(tcp::recv(&mut conn, &mut out).unwrap(), 2);
+    assert_eq!(&out[..2], b"hi");
+    assert_eq!(tcp::recv(&mut conn, &mut out).unwrap(), 0);
+}
+
+#[test]
+fn tcp_segments_respect_the_ip_payload_limit() {
+    for size in [0usize, 1, 1380, 1381, 1460, 1461, 3000] {
+        clear_network();
+        let mut conn = tcp::connect([10, 0, 2, 2], 80, 41015).expect("handshake");
+        let data = vec![9u8; size];
+        tcp::send(&mut conn, &data).expect("send must stay within the IP limit");
+        assert_eq!(
+            DATA_BYTES.load(Ordering::SeqCst) as usize,
+            size,
+            "all bytes must be sent for size {}",
+            size
+        );
+    }
 }

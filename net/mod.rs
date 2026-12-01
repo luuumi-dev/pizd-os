@@ -23,6 +23,9 @@ const ICMP_ECHO_REQUEST: u8 = 8;
 const ICMP_ECHO_REPLY: u8 = 0;
 /// Таймаут ожидания в тиках PIT (100 Гц), то есть одна секунда.
 const TIMEOUT_TICKS: u64 = 100;
+/// Максимум полезной нагрузки IPv4-пакета: MTU 1500 минус заголовок IP.
+/// Верхние уровни обязаны выводить свой размер сегмента из этой величины.
+pub const MAX_IP_PAYLOAD: usize = 1500 - 20;
 
 pub enum Incoming {
     Arp { ip: [u8; 4], mac: [u8; 6] },
@@ -221,7 +224,7 @@ pub fn send_ip(
     proto: u8,
     payload: &[u8],
 ) -> Result<(), &'static str> {
-    if payload.len() > 1400 {
+    if payload.len() > MAX_IP_PAYLOAD {
         return Err("payload too large");
     }
     let mut frame = [0u8; 1600];
