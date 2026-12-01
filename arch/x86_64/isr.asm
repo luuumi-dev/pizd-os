@@ -137,7 +137,8 @@ load_gdt_and_tss:
     ltr si
     retfq
 
-; void enter_ring3(uint64_t entry_rip, uint64_t user_rsp)
+; void enter_ring3(uint64_t entry_rip, uint64_t user_rsp, uint64_t argc, uint64_t argv)
+; На входе: rdi=entry, rsi=rsp, rdx=argc, rcx=argv
 global enter_ring3
 enter_ring3:
     cli
@@ -152,6 +153,8 @@ enter_ring3:
     push qword 0x202    ; RFLAGS (IF=1)
     push qword 0x23     ; CS = USER_CS (0x20 | 3)
     push rdi            ; RIP
+    mov rdi, rdx        ; argc — первый аргумент по SysV
+    mov rsi, rcx        ; argv — второй аргумент
     iretq
 
 section .rodata

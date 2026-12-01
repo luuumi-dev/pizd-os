@@ -170,6 +170,12 @@ def filesystem_test():
             vm.send('/mnt/u.txt\n')
             out = vm.until(PROMPT)
             assert b'alpha' in out and b'beta' in out, out
+            # argv path: no prompt, path comes from the command line.
+            out = vm.command('run ucat.elf /mnt/u.txt')
+            assert b'alpha' in out and b'beta' in out, out
+            assert b'file: ' not in out, out
+            out = vm.command('run ucat.elf /mnt/u.txt ignored extra args')
+            assert b'alpha' in out, out
             # Destructive format must refuse while files exist.
             assert b'rerun' in vm.command('mkfs')
             assert b'hello.elf' in vm.command('ls /mnt')

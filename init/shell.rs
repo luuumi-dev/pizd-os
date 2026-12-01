@@ -124,7 +124,7 @@ fn cmd_ring3test() {
         crate::printk!("ring3test: out of memory\n");
         return;
     };
-    let Some(pid_a) = sched::spawn_user("ring3_ok", pml4_a, entry_a, rsp_a) else {
+    let Some(pid_a) = sched::spawn_user("ring3_ok", pml4_a, entry_a, rsp_a, 0, 0) else {
         vmm::destroy_user_pml4(pml4_a);
         crate::printk!("ring3test: scheduler full\n");
         return;
@@ -141,7 +141,7 @@ fn cmd_ring3test() {
         crate::printk!("ring3test: out of memory\n");
         return;
     };
-    let Some(pid_b) = sched::spawn_user("ring3_fault", pml4_b, entry_b, rsp_b) else {
+    let Some(pid_b) = sched::spawn_user("ring3_fault", pml4_b, entry_b, rsp_b, 0, 0) else {
         vmm::destroy_user_pml4(pml4_b);
         crate::printk!("ring3test: scheduler full\n");
         return;
@@ -153,13 +153,26 @@ fn cmd_ring3test() {
     crate::printk!("ring3test: kernel survived both Ring 3 tests!\n");
 }
 
-fn cmd_run(name: &str) {
+fn cmd_run(args: &str) {
     use crate::arch::x86_64::io::hlt;
     use crate::kernel::elf;
 
-    if name.is_empty() {
-        crate::printk!("usage: run <elf_file>\n");
+    let mut words = args.split_whitespace();
+    let Some(name) = words.next() else {
+        crate::printk!("usage: run <elf_file> [args...]\n");
         return;
+    };
+    let mut argv: [&str; 8] = [""; 8];
+    let mut argc = 0usize;
+    argv[argc] = name;
+    argc += 1;
+    for w in words {
+        if argc == argv.len() {
+            crate::printk!("run: too many arguments (max 7)\n");
+            return;
+        }
+        argv[argc] = w;
+        argc += 1;
     }
     let buf_ptr = crate::mm::kmalloc::kmalloc(32768);
     if buf_ptr.is_null() {
@@ -169,7 +182,7 @@ fn cmd_run(name: &str) {
     let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 32768) };
     let res = read_path(name, slice);
     let loaded = match res {
-        Ok((n, FileKind::Binary)) => elf::load_elf64(&slice[..n]),
+        Ok((n, FileKind::Binary)) => elf::load_elf64(&slice[..n], &argv[..argc]),
         Ok((_, FileKind::Text)) => {
             crate::mm::kmalloc::kfree(buf_ptr);
             crate::printk!("run: {} is not a binary\n", name);
@@ -185,7 +198,14 @@ fn cmd_run(name: &str) {
 
     match loaded {
         Ok(img) => {
-            if let Some(pid) = sched::spawn_user("elf64", img.pml4_phys, img.entry_rip, img.user_rsp) {
+            if let Some(pid) = sched::spawn_user(
+                "elf64",
+                img.pml4_phys,
+                img.entry_rip,
+                img.user_rsp,
+                img.argc,
+                img.argv,
+            ) {
                 while sched::is_pid_alive(pid) {
                     unsafe { hlt(); }
                 }
@@ -355,7 +375,7 @@ fn cmd_preempt() {
             crate::printk!("preempt: out of memory\n");
             return;
         };
-        match sched::spawn_user("spin", pml4, entry, rsp) {
+        match sched::spawn_user("spin", pml4, entry, rsp, 0, 0) {
             Some(pid) => pids[slot] = pid,
             None => {
                 vmm::destroy_user_pml4(pml4);

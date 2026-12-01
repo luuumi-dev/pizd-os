@@ -64,7 +64,7 @@ static SCHED: IrqSpinLock<SchedState> = IrqSpinLock::new(SchedState::new());
 
 extern "C" {
     fn switch_to(old_rsp: *mut u64, new_rsp: u64);
-    fn enter_ring3(entry_rip: u64, user_rsp: u64) -> !;
+    fn enter_ring3(entry_rip: u64, user_rsp: u64, argc: u64, argv: u64) -> !;
 }
 
 #[no_mangle]
@@ -82,15 +82,21 @@ extern "C" fn task_trampoline() -> ! {
 extern "C" fn user_trampoline() -> ! {
     let entry_rip: u64;
     let user_rsp: u64;
+    let argc: u64;
+    let argv: u64;
     unsafe {
         core::arch::asm!(
             "mov {}, r12",
             "mov {}, r13",
+            "mov {}, r14",
+            "mov {}, r15",
             out(reg) entry_rip,
             out(reg) user_rsp,
+            out(reg) argc,
+            out(reg) argv,
             options(nomem, nostack)
         );
-        enter_ring3(entry_rip, user_rsp);
+        enter_ring3(entry_rip, user_rsp, argc, argv);
     }
 }
 
@@ -220,7 +226,14 @@ pub fn spawn(name: &'static str, entry: fn() -> !) -> Option<u32> {
     pid_opt
 }
 
-pub fn spawn_user(name: &'static str, pml4_phys: u64, entry_rip: u64, user_rsp: u64) -> Option<u32> {
+pub fn spawn_user(
+    name: &'static str,
+    pml4_phys: u64,
+    entry_rip: u64,
+    user_rsp: u64,
+    argc: u64,
+    argv: u64,
+) -> Option<u32> {
     let stack_base = kmalloc(STACK_SIZE);
     if stack_base.is_null() {
         return None;
@@ -241,8 +254,8 @@ pub fn spawn_user(name: &'static str, pml4_phys: u64, entry_rip: u64, user_rsp: 
         push(&mut sp, 0);         // rbx
         push(&mut sp, entry_rip); // r12
         push(&mut sp, user_rsp);  // r13
-        push(&mut sp, 0);         // r14
-        push(&mut sp, 0);         // r15
+        push(&mut sp, argc);      // r14
+        push(&mut sp, argv);      // r15
     }
 
     let mut old_reap = core::ptr::null_mut();

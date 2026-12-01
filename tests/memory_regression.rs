@@ -66,9 +66,9 @@ fn elf_image(entry: u64, flags: u32) -> Vec<u8> {
 #[test]
 fn elf_rejects_unmapped_or_nonexecutable_entry_before_allocating() {
     for (entry, flags) in [(0x4000_2000, 5), (0x4000_1000, 4)] {
-        assert!(matches!(elf::load_elf64(&elf_image(entry, flags)), Err(elf::ElfError::BadSegment)));
+        assert!(matches!(elf::load_elf64(&elf_image(entry, flags), &[]), Err(elf::ElfError::BadSegment)));
     }
-    assert!(matches!(elf::load_elf64(&elf_image(0x4000_1000, 5)), Err(elf::ElfError::OutOfMemory)));
+    assert!(matches!(elf::load_elf64(&elf_image(0x4000_1000, 5), &[]), Err(elf::ElfError::OutOfMemory)));
 }
 
 mod arch { pub mod x86_64 { pub mod io {

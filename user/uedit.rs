@@ -12,15 +12,22 @@ use core::panic::PanicInfo;
 use usys::*;
 
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn _start(argc: u64, argv: *const *const u8) -> ! {
     let mut path_buf = [0u8; 64];
-    print("edit file: ");
-    let n = read_line(&mut path_buf);
-    if n < 0 {
-        print_errno("read", n);
-        exit(1);
-    }
-    let path = match core::str::from_utf8(&path_buf[..n as usize]) {
+    // Аргумент из оболочки, иначе спрашиваем путь интерактивно.
+    let n = match unsafe { arg(argc, argv, 1, &mut path_buf) } {
+        Some(n) => n,
+        None => {
+            print("edit file: ");
+            let r = read_line(&mut path_buf);
+            if r < 0 {
+                print_errno("read", r);
+                exit(1);
+            }
+            r as usize
+        }
+    };
+    let path = match core::str::from_utf8(&path_buf[..n]) {
         Ok(p) => p.trim(),
         Err(_) => {
             print("uedit: path is not valid UTF-8\n");

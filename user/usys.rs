@@ -67,6 +67,24 @@ pub fn fwrite(path: &str, data: &[u8]) -> i64 {
     )
 }
 
+/// Копирует i-й аргумент командной строки в `out`. Возвращает длину без NUL.
+/// `None` означает, что аргумент не передан или не помещается в буфер.
+pub unsafe fn arg(argc: u64, argv: *const *const u8, i: u64, out: &mut [u8]) -> Option<usize> {
+    if i >= argc || argv.is_null() {
+        return None;
+    }
+    let ptr = *argv.add(i as usize);
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = core::ffi::CStr::from_ptr(ptr as *const core::ffi::c_char).to_bytes();
+    if bytes.len() >= out.len() {
+        return None;
+    }
+    out[..bytes.len()].copy_from_slice(bytes);
+    Some(bytes.len())
+}
+
 pub fn getpid() -> u64 {
     syscall3(SYS_GETPID, 0, 0, 0) as u64
 }
@@ -187,4 +205,13 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     memcmp(a, b, n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+    let mut n = 0usize;
+    while *s.add(n) != 0 {
+        n += 1;
+    }
+    n
 }

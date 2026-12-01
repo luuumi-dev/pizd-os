@@ -11,6 +11,9 @@ const PF_W: u32 = 2;
 
 const USER_STACK_TOP: u64 = 0x4100_4000;
 const USER_STACK_PAGES: u64 = 4; // 16 KiB
+/// Максимум аргументов и суммарный объём строк argv, помещаемый на стек.
+const MAX_ARGV: usize = 8;
+const MAX_ARGV_BYTES: usize = 1024;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
@@ -57,9 +60,12 @@ pub struct LoadedElf {
     pub pml4_phys: u64,
     pub entry_rip: u64,
     pub user_rsp: u64,
+    pub argc: u64,
+    /// Виртуальный адрес массива argv в новом адресном пространстве.
+    pub argv: u64,
 }
 
-pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, ElfError> {
+pub fn load_elf64(image: &[u8], argv: &[&str]) -> Result<LoadedElf, ElfError> {
     if image.len() < core::mem::size_of::<Elf64Ehdr>() {
         return Err(ElfError::TooSmall);
     }
@@ -177,6 +183,8 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, ElfError> {
     }
 
     // Map 16 KiB user stack (RW + NX)
+    let stack_base = USER_STACK_TOP - USER_STACK_PAGES * 4096;
+    let mut stack_frames = [0u64; USER_STACK_PAGES as usize];
     for p in 0..USER_STACK_PAGES {
         let va = USER_STACK_TOP - (USER_STACK_PAGES - p) * 4096;
         let frame = match pmm::alloc_frame() {
@@ -186,6 +194,7 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, ElfError> {
                 return Err(ElfError::OutOfMemory);
             }
         };
+        stack_frames[p as usize] = frame;
         unsafe { core::ptr::write_bytes(frame as *mut u8, 0, 4096); }
         if vmm::map_page_in(
             pml4,
@@ -201,9 +210,83 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, ElfError> {
         }
     }
 
+    if argv.len() > MAX_ARGV || argv.iter().map(|a| a.len() + 1).sum::<usize>() > MAX_ARGV_BYTES {
+        vmm::destroy_user_pml4(pml4);
+        return Err(ElfError::BadSegment);
+    }
+
+    // Строки argv кладутся в верх стека, ниже — массив указателей.
+    let mut sp = USER_STACK_TOP;
+    let mut arg_ptrs = [0u64; MAX_ARGV];
+    for (i, arg) in argv.iter().enumerate().rev() {
+        let bytes = arg.as_bytes();
+        if bytes.contains(&0) {
+            vmm::destroy_user_pml4(pml4);
+            return Err(ElfError::BadSegment);
+        }
+        sp -= (bytes.len() + 1) as u64;
+        if sp < stack_base + 64 {
+            vmm::destroy_user_pml4(pml4);
+            return Err(ElfError::BadSegment);
+        }
+        write_stack(&stack_frames, stack_base, sp, bytes);
+        write_stack(&stack_frames, stack_base, sp + bytes.len() as u64, &[0]);
+        arg_ptrs[i] = sp;
+    }
+    sp &= !0xF;
+    sp -= 8 * (argv.len() + 1) as u64;
+    if sp < stack_base + 16 {
+        vmm::destroy_user_pml4(pml4);
+        return Err(ElfError::BadSegment);
+    }
+    for i in 0..argv.len() {
+        write_stack(
+            &stack_frames,
+            stack_base,
+            sp + (i * 8) as u64,
+            &arg_ptrs[i].to_le_bytes(),
+        );
+    }
+    write_stack(
+        &stack_frames,
+        stack_base,
+        sp + (argv.len() * 8) as u64,
+        &[0u8; 8],
+    );
+    // Соглашение о вызове SysV: на входе в функцию rsp ≡ 8 (mod 16), потому что
+    // call уже положил адрес возврата. Точка входа программы — обычная функция,
+    // и кодогенератор опирается на это: `movaps` по смещению от rsp иначе даёт #GP.
+    let user_rsp = (sp & !0xF) - 8;
+    if user_rsp < stack_base + 16 {
+        vmm::destroy_user_pml4(pml4);
+        return Err(ElfError::BadSegment);
+    }
+
     Ok(LoadedElf {
         pml4_phys: pml4,
         entry_rip: ehdr.e_entry,
-        user_rsp: USER_STACK_TOP - 8,
+        user_rsp,
+        argc: argv.len() as u64,
+        argv: sp,
     })
+}
+
+/// Копирует байты по виртуальному адресу стека через identity-mapped физические
+/// страницы: ядро не зависит от того, активно ли адресное пространство процесса.
+fn write_stack(frames: &[u64], base: u64, va: u64, bytes: &[u8]) {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let cur = va + off as u64;
+        let page = ((cur - base) / 4096) as usize;
+        let page_off = ((cur - base) % 4096) as usize;
+        let n = (4096 - page_off).min(bytes.len() - off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes[off..].as_ptr(),
+                (frames[page] as *mut u8).add(page_off),
+                n,
+            );
+        }
+        off += n;
+    }
 }
