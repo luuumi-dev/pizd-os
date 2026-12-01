@@ -513,6 +513,72 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 abi::SYS_TIME => {
                     tf.rax = crate::arch::x86_64::pit::jiffies() * 10;
                 }
+                abi::SYS_FB => {
+                    // SYS_FB(op, a, b, c)
+                    match tf.rdi {
+                        abi::FB_INFO => {
+                            let Some(out) = user_buf(tf.rsi, 16, true) else {
+                                tf.rax = (-14i64) as u64;
+                                return;
+                            };
+                            match crate::drivers::fb::info() {
+                                Some(i) => {
+                                    let fields = [i.width, i.height, i.pitch, i.bpp];
+                                    let dst = out.as_mut_ptr() as *mut u32;
+                                    for (k, v) in fields.iter().enumerate() {
+                                        unsafe { dst.add(k).write_unaligned(*v); }
+                                    }
+                                    tf.rax = 0;
+                                }
+                                None => tf.rax = (-19i64) as u64, // -ENODEV
+                            }
+                        }
+                        abi::FB_MAP => {
+                            tf.rax = match crate::drivers::fb::map_user(tf.rsi) {
+                                Ok(()) => 0,
+                                Err(_) => (-12i64) as u64, // -ENOMEM
+                            };
+                        }
+                        abi::FB_RESTORE => {
+                            crate::drivers::fb::restore_text();
+                            crate::drivers::vga::redraw();
+                            tf.rax = 0;
+                        }
+                        abi::FB_INIT => {
+                            let w = tf.rsi as u32;
+                            let h = tf.rdx as u32;
+                            tf.rax = match crate::drivers::fb::init(w, h) {
+                                Ok(_) => 0,
+                                Err(_) => (-19i64) as u64,
+                            };
+                        }
+                        _ => tf.rax = (-22i64) as u64,
+                    }
+                }
+                abi::SYS_SYSINFO => {
+                    // SYS_SYSINFO(buf, len) -> 0
+                    let Some(out) = user_buf(tf.rdi, (abi::SI_WORDS * 8) as u64, true) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let (mem_total, mem_free) = crate::mm::pmm::stats();
+                    let (heap_used, heap_free) = crate::mm::kmalloc::stats();
+                    let words: [u64; abi::SI_WORDS] = [
+                        crate::arch::x86_64::pit::jiffies() * 10,
+                        mem_total as u64,
+                        mem_free as u64,
+                        heap_used as u64,
+                        heap_free as u64,
+                        sched::process_count() as u64,
+                        sched::idle_wakeups(),
+                        crate::arch::x86_64::pit::jiffies(),
+                    ];
+                    let dst = out.as_mut_ptr() as *mut u64;
+                    for (k, v) in words.iter().enumerate() {
+                        unsafe { dst.add(k).write_unaligned(*v); }
+                    }
+                    tf.rax = 0;
+                }
                 abi::SYS_SCREEN => {
                     // SYS_SCREEN(op, a, b, c)
                     match tf.rdi {

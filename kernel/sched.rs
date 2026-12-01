@@ -689,6 +689,27 @@ pub fn current_slot() -> usize {
     s.current
 }
 
+/// Сколько раз swapper/0 просыпался в простое. Сравнение приращений с тиками
+/// PIT даёт настоящую долю простоя, без выдуманных процентов.
+static IDLE_WAKEUPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn note_idle() {
+    IDLE_WAKEUPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn idle_wakeups() -> u64 {
+    IDLE_WAKEUPS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Число живых задач, включая swapper/0.
+pub fn process_count() -> usize {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .filter(|t| !matches!(t.state, TaskState::Unused))
+        .count()
+}
+
 pub fn current_pid() -> u32 {
     let s = SCHED.lock();
     s.tasks[s.current].pid

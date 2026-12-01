@@ -8,6 +8,9 @@ pub const PAGE_WRITABLE: u64 = 1 << 1;
 pub const PAGE_USER: u64 = 1 << 2;
 pub const PAGE_HUGE: u64 = 1 << 7;
 pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
+/// Программный бит (доступен для ОС, CPU его игнорирует): страница отображает
+/// MMIO/устройство, а не кадр из PMM, поэтому освобождать её нельзя.
+pub const PAGE_DEVICE: u64 = 1 << 9;
 
 /// Окно ядра для стеков задач: отдельные виртуальные адреса, чтобы под стеком
 /// оставалась реально несмонтированная защитная страница.
@@ -543,7 +546,11 @@ pub fn destroy_user_pml4(pml4_phys: u64) {
                     let pt = phys_to_table(pt_phys);
                     for i1 in 0..512 {
                         let e1 = pt.entries[i1];
-                        if (e1 & PAGE_PRESENT) != 0 && (e1 & PAGE_USER) != 0 {
+                        // MMIO (framebuffer) не принадлежит PMM: освобождать нельзя.
+                        if (e1 & PAGE_PRESENT) != 0
+                            && (e1 & PAGE_USER) != 0
+                            && (e1 & PAGE_DEVICE) == 0
+                        {
                             pmm::free_frame(e1 & ADDR_MASK);
                         }
                     }

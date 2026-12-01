@@ -315,4 +315,5 @@ pub fn seed() {
     write_file("upipe.elf", include_bytes!("../build/upipe.elf"), FileKind::Binary);
     write_file("upoll.elf", include_bytes!("../build/upoll.elf"), FileKind::Binary);
     write_file("ucrash.elf", include_bytes!("../build/ucrash.elf"), FileKind::Binary);
+    write_file("ufb.elf", include_bytes!("../build/ufb.elf"), FileKind::Binary);
 }

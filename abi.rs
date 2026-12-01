@@ -1,4 +1,4 @@
-// Контракт системных вызовов RUSTOS.
+// Контракт системных вызовов pizd OS.
 //
 // Один файл включается и ядром, и пользовательскими программами, и хостовыми
 // тестами, поэтому номера не могут разойтись между ними.
@@ -137,6 +137,32 @@ pub const SYS_TIME: u64 = 37;
 pub const POLL_CONSOLE: u32 = 0;
 pub const POLL_PIPE_READ: u32 = 1;
 
+// --- Графический framebuffer ---
+/// `fb(op, a, b, c)`: 0=INFO (a=ptr на [u32;4]), 1=MAP (a=user VA), 2=RESTORE
+pub const SYS_FB: u64 = 38;
+pub const FB_INFO: u64 = 0;
+pub const FB_MAP: u64 = 1;
+pub const FB_RESTORE: u64 = 2;
+/// 3=INIT (a=width, b=height): переключает VGA в линейный режим.
+pub const FB_INIT: u64 = 3;
+/// Фиксированный адрес окна framebuffer в адресном пространстве процесса.
+/// PML4[128], поэтому это окно не наследуется через fork и не попадает в exec.
+pub const FB_VA: u64 = 0x0000_4000_0000_0000;
+
+/// `sysinfo(buf, len) -> 0`: реальные счётчики ядра, без выдуманных датчиков.
+pub const SYS_SYSINFO: u64 = 39;
+
+/// Раскладка буфера `SYS_SYSINFO`: u64-поля, все значения — настоящие.
+pub const SI_UPTIME_MS: usize = 0;
+pub const SI_MEM_TOTAL_KB: usize = 1;
+pub const SI_MEM_FREE_KB: usize = 2;
+pub const SI_HEAP_USED: usize = 3;
+pub const SI_HEAP_FREE: usize = 4;
+pub const SI_PROCS: usize = 5;
+pub const SI_IDLE_TICKS: usize = 6;
+pub const SI_TOTAL_TICKS: usize = 7;
+pub const SI_WORDS: usize = 8;
+
 // --- Диагностика и временные расширения (128..=255) ---
 /// `ps(buf, len) -> bytes`
 pub const SYS_PS: u64 = 128;
@@ -195,6 +221,8 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_DUP2, name: "dup2", argc: 2, implemented: true, reserved: false },
     SyscallSpec { num: SYS_POLL, name: "poll", argc: 3, implemented: true, reserved: false },
     SyscallSpec { num: SYS_TIME, name: "time_ms", argc: 0, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_FB, name: "fb", argc: 4, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_SYSINFO, name: "sysinfo", argc: 2, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SCREEN, name: "screen", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_READKEY, name: "readkey", argc: 0, implemented: true, reserved: false },
     SyscallSpec { num: SYS_PS, name: "ps", argc: 2, implemented: true, reserved: false },

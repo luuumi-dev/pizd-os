@@ -208,6 +208,12 @@ pub fn init() {
     v.clear();
 }
 
+/// Перерисовывает сохранённый экран после возврата из графического режима.
+pub fn redraw() {
+    let mut v = VGA.lock();
+    unsafe { v.render(); }
+}
+
 pub fn set_color(fg: u8, bg: u8) {
     VGA.lock().color = (bg << 4) | (fg & 0x0F);
 }

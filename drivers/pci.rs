@@ -91,6 +91,73 @@ pub fn bar_io_base(dev: &PciDevice, bar_idx: u8) -> Option<u16> {
     }
 }
 
+/// Включает доступ к памяти устройства (Command bit 1). Для framebuffer нужно
+/// и Memory Space, и Bus Master, поэтому биты 1 и 2 ставятся вместе.
+pub fn enable_memory(dev: &PciDevice) {
+    let _guard = CONFIG.lock();
+    unsafe {
+        outl_port(PCI_CONFIG_ADDR, config_addr(dev.bus, dev.dev, dev.func, 0x04));
+        let cmd = inl_port(PCI_CONFIG_DATA) as u16 | 0x06;
+        asm!("out dx, ax", in("dx") PCI_CONFIG_DATA, in("ax") cmd,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Базовый адрес memory BAR (64-битные BAR собираются из двух половин).
+pub fn bar_mem_base(dev: &PciDevice, bar_idx: u8) -> Option<u64> {
+    if bar_idx >= 6 {
+        return None;
+    }
+    let bar = read32(dev.bus, dev.dev, dev.func, 0x10 + bar_idx * 4);
+    if (bar & 1) == 1 {
+        return None; // I/O BAR, не память
+    }
+    let kind = (bar >> 1) & 3;
+    let mut base = (bar & !0xF) as u64;
+    if kind == 2 && bar_idx < 5 {
+        let hi = read32(dev.bus, dev.dev, dev.func, 0x10 + (bar_idx + 1) * 4) as u64;
+        base |= hi << 32;
+    }
+    if base == 0 {
+        None
+    } else {
+        Some(base)
+    }
+}
+
+pub fn find_class(class: u8, subclass: u8) -> Option<PciDevice> {
+    for bus in 0..=255u8 {
+        for dev in 0..32u8 {
+            let v0 = read16(bus, dev, 0, 0x00);
+            if v0 == 0xFFFF {
+                continue;
+            }
+            let hdr = read8(bus, dev, 0, 0x0E);
+            let max_func = if (hdr & 0x80) != 0 { 8 } else { 1 };
+            for func in 0..max_func {
+                let vid = read16(bus, dev, func, 0x00);
+                if vid == 0xFFFF {
+                    continue;
+                }
+                let c = read8(bus, dev, func, 0x0B);
+                let s = read8(bus, dev, func, 0x0A);
+                if c == class && s == subclass {
+                    return Some(PciDevice {
+                        bus,
+                        dev,
+                        func,
+                        vendor_id: vid,
+                        device_id: read16(bus, dev, func, 0x02),
+                        class_code: c,
+                        subclass: s,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn find_device(vendor: u16, device: u16) -> Option<PciDevice> {
     for bus in 0..=255u8 {
         for dev in 0..32u8 {

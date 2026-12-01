@@ -10,7 +10,7 @@ import time
 
 
 USH_PROMPT = b'ush$ '
-KERNEL_PROMPT = b'rustos> '
+KERNEL_PROMPT = b'pizd> '
 
 
 class VM:
@@ -545,7 +545,7 @@ def desktop_test():
             # Кадр рабочего стола и живая терминальная сессия.
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
-            assert b'RUSTOS' in out, out
+            assert b'pizd' in out, out
             assert b'Terminal 1' in out, out
             # Файловый менеджер показывает реальный файл с диска.
             assert b'note.txt' in out, out
@@ -606,7 +606,7 @@ def desktop_test():
             time.sleep(0.2)
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
-            assert b'RUSTOS' in out, out
+            assert b'pizd' in out, out
             vm.send('\x98')
             time.sleep(0.2)
 
@@ -625,7 +625,7 @@ def desktop_test():
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
             assert b'PROC FAULT' in out, out
-            assert b'RUSTOS' in out, out
+            assert b'pizd' in out, out
 
             # Метрики: событийный цикл, а не полная перерисовка.
             vm.send('\x19')

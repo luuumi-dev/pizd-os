@@ -6,6 +6,7 @@ use crate::mm::{kmalloc, pmm, vmm};
 
 fn kworker_loop() -> ! {
     loop {
+        sched::note_idle();
         unsafe { io::hlt(); }
     }
 }
@@ -43,7 +44,7 @@ pub extern "C" fn start_kernel(mb_info_addr: u64) -> ! {
     vga::init();
 
     crate::pr_info!(
-        "OS kernel (x86_64) booting... [gen={} hash=0x{:016x} host={}]",
+        "pizd OS (x86_64) booting... [gen={} hash=0x{:016x} host={}]",
         crate::sysconf::GENERATION_ID,
         crate::sysconf::CONFIG_HASH,
         crate::sysconf::HOSTNAME
@@ -102,6 +103,7 @@ pub extern "C" fn start_kernel(mb_info_addr: u64) -> ! {
     crate::pr_info!("kernel: interrupts enabled, entering swapper/0 idle loop");
 
     loop {
+        sched::note_idle();
         unsafe { io::hlt(); }
     }
 }

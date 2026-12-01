@@ -970,9 +970,9 @@ impl Desktop {
     fn draw(&mut self) {
         let bg = (self.theme_bg << 4) | self.theme_text;
         self.screen.clear(bg);
-        self.screen.text(1, 0, "RUSTOS desktop", self.theme_bar);
+        self.screen.text(1, 0, "pizd OS desktop", self.theme_bar);
         self.screen.fill(0, 0, W, 1, b' ', self.theme_bar);
-        self.screen.text(1, 0, "RUSTOS", self.theme_accent);
+        self.screen.text(1, 0, "pizd", self.theme_accent);
         self.screen.text(9, 0, "F2 menu  F1 help", self.theme_bar);
 
         // Окна по возрастанию z.

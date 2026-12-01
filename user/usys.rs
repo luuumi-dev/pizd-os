@@ -215,6 +215,42 @@ pub fn screen_dump(buf: &mut [u8]) -> i64 {
     syscall3(SYS_SCREEN, SCREEN_DUMP, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+/// Параметры framebuffer: (width, height, pitch, bpp) или None.
+pub fn fb_info() -> Option<(u32, u32, u32, u32)> {
+    let mut fields = [0u32; 4];
+    let r = syscall3(SYS_FB, FB_INFO, fields.as_mut_ptr() as u64, 0);
+    if r < 0 {
+        return None;
+    }
+    Some((fields[0], fields[1], fields[2], fields[3]))
+}
+
+/// Переключает экран в линейный режим width×height (32 бита).
+pub fn fb_init(width: u32, height: u32) -> bool {
+    syscall3(SYS_FB, FB_INIT, width as u64, height as u64) == 0
+}
+
+/// Отображает framebuffer по адресу `FB_VA`. Возвращает указатель или None.
+pub fn fb_map() -> Option<*mut u32> {
+    let r = syscall3(SYS_FB, FB_MAP, FB_VA, 0);
+    if r < 0 {
+        return None;
+    }
+    Some(FB_VA as *mut u32)
+}
+
+pub fn fb_restore() {
+    let _ = syscall3(SYS_FB, FB_RESTORE, 0, 0);
+}
+
+/// Реальные счётчики ядра: [uptime_ms, mem_total_kb, mem_free_kb, heap_used,
+/// heap_free, procs, idle_ticks, total_ticks].
+pub fn sysinfo() -> [u64; SI_WORDS] {
+    let mut words = [0u64; SI_WORDS];
+    let _ = syscall3(SYS_SYSINFO, words.as_mut_ptr() as u64, (SI_WORDS * 8) as u64, 0);
+    words
+}
+
 pub fn readkey() -> u8 {
     syscall3(SYS_READKEY, 0, 0, 0) as u8
 }
