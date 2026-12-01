@@ -27,6 +27,8 @@ test: | $(BUILD)
 	./$(BUILD)/diskfs_tests
 	rustc --edition 2021 --test tests/abi_table.rs -o $(BUILD)/abi_tests
 	./$(BUILD)/abi_tests
+	rustc --edition 2021 --test tests/mount_logic.rs -o $(BUILD)/mount_tests
+	./$(BUILD)/mount_tests
 
 $(BUILD):
 	mkdir -p $(BUILD)
