@@ -34,3 +34,4 @@ theme_accent = 11
 clock = true
 # Сколько терминальных сессий открыть при старте.
 startup_terminals = 1
+autostart = true

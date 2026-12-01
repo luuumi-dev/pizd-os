@@ -48,14 +48,14 @@ class VM:
         return result
 
     def boot(self):
-        result = self.until(USH_PROMPT)
+        # Загрузка ведёт в рабочий стол: он владеет экраном и печатает маркер.
+        result = self.until(b'[desktop ready]')
         assert b'selftest PASS' in result, result
-        assert b'ring 3 shell' in result, result
         return result
 
     def to_kernel(self):
-        """Leave the ring 3 shell for the kernel diagnostic shell."""
-        self.process.stdin.write(b'exit\n')
+        """Ctrl+Q в рабочем столе возвращает диагностическую оболочку."""
+        self.process.stdin.write(b'\x11')
         self.process.stdin.flush()
         self.until(KERNEL_PROMPT)
         self.prompt = KERNEL_PROMPT

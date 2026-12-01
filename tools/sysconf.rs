@@ -29,6 +29,7 @@ struct SystemConfig {
     desktop_theme_accent: u8,
     desktop_clock: bool,
     desktop_startup_terminals: u32,
+    desktop_autostart: bool,
 }
 
 impl Default for SystemConfig {
@@ -54,6 +55,7 @@ impl Default for SystemConfig {
             desktop_theme_accent: 11,
             desktop_clock: true,
             desktop_startup_terminals: 1,
+            desktop_autostart: true,
         }
     }
 }
@@ -217,6 +219,7 @@ fn parse_toml(src: &str) -> Result<SystemConfig, ParseError> {
             }
             "desktop.theme_accent" => cfg.desktop_theme_accent = parse_color(val, line_no)?,
             "desktop.clock" => cfg.desktop_clock = parse_bool(val, line_no)?,
+            "desktop.autostart" => cfg.desktop_autostart = parse_bool(val, line_no)?,
             "desktop.startup_terminals" => {
                 let n = parse_u32(val, line_no)?;
                 if n > 4 {
@@ -373,7 +376,7 @@ fn generate_boot_artifact(c: &SystemConfig, gen_id: u32, hash: u64, out_path: &P
          pub const DESKTOP_BAR_BG: u8 = {d_bar_bg};\n\
          pub const DESKTOP_ACCENT: u8 = {d_accent};\n\
          pub const DESKTOP_CLOCK: bool = {d_clock};\n\
-         pub const DESKTOP_STARTUP_TERMINALS: u32 = {d_startup};\n",
+         pub const DESKTOP_STARTUP_TERMINALS: u32 = {d_startup};\n         pub const DESKTOP_AUTOSTART: bool = {d_autostart};\n",
         fmt_ver = BOOT_CONFIG_FORMAT_VERSION,
         gen_id = gen_id,
         hash = hash,
@@ -393,6 +396,7 @@ fn generate_boot_artifact(c: &SystemConfig, gen_id: u32, hash: u64, out_path: &P
         d_accent = c.desktop_theme_accent,
         d_clock = c.desktop_clock,
         d_startup = c.desktop_startup_terminals,
+        d_autostart = c.desktop_autostart,
     );
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;

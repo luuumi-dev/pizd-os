@@ -1670,7 +1670,9 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
     desktop.draw_status();
     desktop.screen.flush();
     desktop.metrics.startup_ms = time_ms().saturating_sub(started);
-    desktop.set_status("desktop ready: F1 help, F2 menu, Ctrl+T terminal");
+    desktop.set_status("desktop ready: F1 help, F2 menu, Ctrl+N terminal");
+    // Маркер для автотестов: экран теперь принадлежит рабочему столу.
+    print("[desktop ready]\n");
 
     loop {
         desktop.step();

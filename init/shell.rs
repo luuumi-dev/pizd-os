@@ -824,6 +824,21 @@ fn exec_cmd(line: &str) {
 /// Точка входа PID 1: пользовательская оболочка в Ring 3, при неудаче — ядерная.
 /// `exit` в ush завершает её и открывает ядерную оболочку для диагностики.
 pub fn run_init() -> ! {
+    // Рабочий стол — основной интерфейс, если так задано в system.toml.
+    // Ctrl+Q в рабочем столе возвращает диагностическую оболочку.
+    if crate::sysconf::DESKTOP_AUTOSTART {
+        crate::pr_info!("init[1]: starting the desktop (Ring 3); Ctrl+Q gives the kernel shell");
+        match crate::kernel::exec::spawn_program(&["utui.elf"]) {
+            Ok(pid) => {
+                let code = sched::wait_for_quiet(pid).unwrap_or(-1);
+                sched::reap_dead();
+                crate::printk!("init: desktop exited (code={}), kernel shell\n", code);
+            }
+            Err(e) => crate::printk!("init: cannot start utui.elf: {}; kernel shell\n", e),
+        }
+        return run_init_shell();
+    }
+
     crate::pr_info!("init[1]: starting ush (Ring 3); 'exit' drops to the kernel shell");
     match crate::kernel::exec::spawn_program(&["ush.elf"]) {
         Ok(pid) => {
