@@ -111,6 +111,12 @@ pub fn handle_irq() {
         return;
     }
 
+    // F1..F10 (0x3B..0x44) отдаём отдельными кодами 0x90..0x99.
+    if (0x3B..=0x44).contains(&sc) {
+        kbd.push(0x90 + (sc - 0x3B));
+        return;
+    }
+
     if (sc as usize) < SCANCODE_MAP.len() {
         let mut ch = if kbd.shift {
             SCANCODE_SHIFT[sc as usize]
@@ -128,6 +134,11 @@ pub fn handle_irq() {
             kbd.push(ch);
         }
     }
+}
+
+pub fn has_pending() -> bool {
+    let kbd = KBD.lock();
+    kbd.head != kbd.tail
 }
 
 pub fn try_pop_char() -> Option<u8> {

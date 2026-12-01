@@ -163,6 +163,34 @@ pub fn fstat(fd: u64, buf: &mut [u8]) -> i64 {
     syscall3(SYS_FSTAT, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+/// Создаёт канал. Возвращает (fd чтения, fd записи).
+pub fn pipe() -> (i64, i64) {
+    let mut fds = [0u32; 2];
+    let r = syscall3(SYS_PIPE, fds.as_mut_ptr() as u64, 8, 0);
+    if r < 0 {
+        return (r, r);
+    }
+    (fds[0] as i64, fds[1] as i64)
+}
+
+pub fn dup2(old: u64, new: u64) -> i64 {
+    syscall3(SYS_DUP2, old, new, 0)
+}
+
+/// Ждёт события. `entries` — пары (kind, id), возвращает маску готовых.
+pub fn poll(entries: &[(u32, u32)], timeout_ms: u64) -> u64 {
+    syscall3(
+        SYS_POLL,
+        entries.as_ptr() as u64,
+        entries.len() as u64,
+        timeout_ms,
+    ) as u64
+}
+
+pub fn time_ms() -> u64 {
+    syscall3(SYS_TIME, 0, 0, 0) as u64
+}
+
 pub fn screen_info() -> (usize, usize) {
     let packed = syscall3(SYS_SCREEN, SCREEN_INFO, 0, 0) as u64;
     (((packed >> 16) & 0xFFFF) as usize, (packed & 0xFFFF) as usize)

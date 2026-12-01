@@ -289,7 +289,6 @@ pub fn reap_dead() {
         };
         match reaped {
             Some((slot, stack_slot, cr3)) => {
-                crate::kernel::vfs::close_all(slot);
                 if stack_slot != usize::MAX {
                     kstack::free(stack_slot);
                 }
@@ -704,23 +703,36 @@ pub fn is_pid_alive(pid: u32) -> bool {
 
 /// Помечает задачу мёртвой. Текущую задачу убить нельзя: она должна вызвать exit_current().
 pub fn kill(pid: u32) -> bool {
-    let mut s = SCHED.lock();
-    let current = s.current;
-    for i in 0..MAX_TASKS {
-        if i == current || s.tasks[i].pid != pid {
-            continue;
+    let slot = {
+        let mut s = SCHED.lock();
+        let current = s.current;
+        let mut found = None;
+        for i in 0..MAX_TASKS {
+            if i == current || s.tasks[i].pid != pid {
+                continue;
+            }
+            if matches!(s.tasks[i].state, TaskState::Running | TaskState::Ready) {
+                s.tasks[i].state = TaskState::Dead;
+                s.tasks[i].exit_code = -4; // -EINTR
+                found = Some(i);
+                break;
+            }
         }
-        if s.tasks[i].state == TaskState::Running || s.tasks[i].state == TaskState::Ready {
-            s.tasks[i].state = TaskState::Dead;
-            s.tasks[i].exit_code = -4; // -EINTR
-            return true;
+        found
+    };
+    match slot {
+        Some(i) => {
+            // Ресурсы освобождаются сразу: завершённая задача больше не исполняется.
+            crate::kernel::vfs::close_all(i);
+            true
         }
+        None => false,
     }
-    false
 }
 
 /// Ожидание без регистрации на переднем плане: используется PID 1, который
-/// запускает оболочку. Иначе Ctrl+C в приглашении убивал бы саму оболочку.
+/// запускает оболочку, и ядерной оболочкой. Иначе Ctrl+C в приглашении убивал
+/// бы саму оболочку.
 pub fn wait_for_quiet(pid: u32) -> Option<i64> {
     let irq_was_on = crate::kernel::sync::irqs_enabled();
     let code = loop {
@@ -760,9 +772,8 @@ pub fn wait_for_quiet(pid: u32) -> Option<i64> {
     Some(code)
 }
 
-/// Блокируется до завершения задачи и возвращает её код выхода.
-/// Сохраняет состояние IF вызывающего: работает и из обработчика прерываний,
-/// и из обычной задачи.
+/// Блокируется до завершения задачи, регистрируя её на переднем плане.
+/// Ctrl+C адресуется именно ей; повторное нажатие эскалируется до SIGKILL.
 pub fn wait_for(pid: u32) -> Option<i64> {
     let irq_was_on = crate::kernel::sync::irqs_enabled();
     let (depth, mut gen) = {
@@ -780,8 +791,6 @@ pub fn wait_for(pid: u32) -> Option<i64> {
                 s.fg_top()
             };
             if target == Some(pid) {
-                // Первый Ctrl+C — SIGINT (программа может его игнорировать),
-                // второй — SIGKILL: иначе зависшую программу не остановить.
                 interrupts += 1;
                 let sig = if interrupts == 1 {
                     crate::abi::SIGINT
@@ -824,7 +833,6 @@ pub fn wait_for(pid: u32) -> Option<i64> {
     {
         let mut s = SCHED.lock();
         s.fg_pop(depth);
-        // Родитель забрал код выхода — слот можно освобождать.
         if let Some(t) = s.tasks.iter_mut().find(|t| t.pid == pid) {
             if t.state == TaskState::Zombie {
                 t.state = TaskState::Dead;
@@ -843,6 +851,9 @@ pub fn ticks_of(pid: u32) -> Option<u64> {
 }
 
 pub fn exit_current(code: i64) -> ! {
+    // Дескрипторы закрываются при завершении: иначе читатель канала не увидит
+    // конец потока, пока родитель не соберёт зомби, и получится взаимная блокировка.
+    crate::kernel::vfs::close_all(current_slot());
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let cur = s.current;

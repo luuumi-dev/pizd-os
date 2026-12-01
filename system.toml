@@ -22,3 +22,15 @@ pmm_max_mb = 128
 
 [boot]
 timeout_sec = 3
+
+[desktop]
+# Тема рабочего стола: атрибуты VGA (старший ниббл — фон, младший — текст).
+theme_text = 7
+theme_background = 0
+theme_bar_text = 0
+theme_bar_background = 7
+theme_accent = 11
+# Показывать часы в строке состояния.
+clock = true
+# Сколько терминальных сессий открыть при старте.
+startup_terminals = 1

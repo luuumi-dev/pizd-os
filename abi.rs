@@ -124,6 +124,19 @@ pub const SCREEN_BLIT: u64 = 1;
 pub const SCREEN_QUIET: u64 = 2;
 pub const SCREEN_DUMP: u64 = 3;
 
+// --- Каналы и ожидание событий ---
+/// `pipe(fds_ptr, len) -> 0`: в буфер пишутся два fd, чтение и запись
+pub const SYS_PIPE: u64 = 34;
+/// `dup2(old, new) -> 0`
+pub const SYS_DUP2: u64 = 35;
+/// `poll(entries, count, timeout_ms) -> битовая маска готовых`
+pub const SYS_POLL: u64 = 36;
+/// `time_ms() -> миллисекунды с загрузки`
+pub const SYS_TIME: u64 = 37;
+
+pub const POLL_CONSOLE: u32 = 0;
+pub const POLL_PIPE_READ: u32 = 1;
+
 // --- Диагностика и временные расширения (128..=255) ---
 /// `ps(buf, len) -> bytes`
 pub const SYS_PS: u64 = 128;
@@ -178,6 +191,10 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_SEND, name: "send", argc: 3, implemented: true, reserved: false },
     SyscallSpec { num: SYS_RECV, name: "recv", argc: 3, implemented: true, reserved: false },
     SyscallSpec { num: SYS_RESOLVE, name: "resolve", argc: 4, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_PIPE, name: "pipe", argc: 2, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_DUP2, name: "dup2", argc: 2, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_POLL, name: "poll", argc: 3, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_TIME, name: "time_ms", argc: 0, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SCREEN, name: "screen", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_READKEY, name: "readkey", argc: 0, implemented: true, reserved: false },
     SyscallSpec { num: SYS_PS, name: "ps", argc: 2, implemented: true, reserved: false },

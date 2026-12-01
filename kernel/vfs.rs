@@ -34,6 +34,8 @@ enum Target {
     Null,
     /// Сетевой сокет: номер во внутренней таблице.
     Socket(u8),
+    /// Конец канала: номер канала и признак «на запись».
+    Pipe { id: u8, write: bool },
 }
 
 #[derive(Copy, Clone)]
@@ -152,8 +154,16 @@ impl Tables {
         }
         self.ofds[idx].refs = self.ofds[idx].refs.saturating_sub(1);
         if self.ofds[idx].refs == 0 {
-            if let Target::Socket(id) = self.ofds[idx].target {
-                crate::net::socket::close(id);
+            match self.ofds[idx].target {
+                Target::Socket(id) => crate::net::socket::close(id),
+                Target::Pipe { id, write } => {
+                    if write {
+                        crate::kernel::pipe::close_writer(id);
+                    } else {
+                        crate::kernel::pipe::close_reader(id);
+                    }
+                }
+                _ => {}
             }
             self.ofds[idx] = OpenFile::empty();
         }
@@ -317,6 +327,58 @@ pub fn open(slot: usize, raw_path: &str, flags: u32) -> Result<u32, &'static str
     }
 }
 
+/// Заводит дескриптор конца канала.
+pub fn open_pipe(slot: usize, id: u8, write: bool) -> Result<u32, &'static str> {
+    if slot >= MAX_TASKS {
+        return Err("bad task");
+    }
+    let file = OpenFile {
+        used: true,
+        refs: 1,
+        target: Target::Pipe { id, write },
+        path: [0; MAX_PATH],
+        path_len: 0,
+        offset: 0,
+        flags: if write { O_WRONLY } else { O_RDONLY },
+        size: 0,
+        mode: 0o600,
+        owner: 0,
+        group: 0,
+    };
+    let mut t = VFS.lock();
+    let Some(ofd) = t.alloc_ofd(file) else {
+        return Err("too many open files");
+    };
+    match t.alloc_fd(slot, ofd) {
+        Some(fd) => Ok(fd),
+        None => {
+            t.drop_ofd(ofd as usize);
+            Err("too many open files")
+        }
+    }
+}
+
+/// Копирует дескриптор `old` в `new`, закрывая прежний `new`.
+pub fn dup2(slot: usize, old: u32, new: u32) -> Result<(), &'static str> {
+    if slot >= MAX_TASKS || old as usize >= MAX_FD || new as usize >= MAX_FD {
+        return Err("bad file descriptor");
+    }
+    let mut t = VFS.lock();
+    let ofd = t.fds[slot][old as usize];
+    if ofd == u16::MAX {
+        return Err("bad file descriptor");
+    }
+    let previous = t.fds[slot][new as usize];
+    if previous != u16::MAX {
+        t.drop_ofd(previous as usize);
+    }
+    t.fds[slot][new as usize] = ofd;
+    if let Some(entry) = t.ofds.get_mut(ofd as usize) {
+        entry.refs += 1;
+    }
+    Ok(())
+}
+
 /// Заводит дескриптор поверх уже созданного сокета.
 pub fn open_socket(slot: usize, socket_id: u8) -> Result<u32, &'static str> {
     if slot >= MAX_TASKS {
@@ -345,6 +407,21 @@ pub fn open_socket(slot: usize, socket_id: u8) -> Result<u32, &'static str> {
             t.drop_ofd(ofd as usize);
             Err("too many open files")
         }
+    }
+}
+
+/// Номер канала для дескриптора чтения: `poll` работает с fd, а не с номером.
+pub fn pipe_of(slot: usize, fd: u32) -> Option<u8> {
+    let t = VFS.lock();
+    match t.snapshot(slot, fd)?.target {
+        Target::Pipe { id, write } => {
+            if write {
+                None
+            } else {
+                Some(id)
+            }
+        }
+        _ => None,
     }
 }
 
@@ -394,6 +471,16 @@ pub fn read(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str>
     }
     match snap.target {
         Target::Null => Ok(0),
+        Target::Pipe { id, write } => {
+            if write {
+                return Err("bad file descriptor");
+            }
+            // Канал блокируется через hlt: на время вызова нужны прерывания.
+            unsafe { crate::arch::x86_64::io::sti(); }
+            let res = crate::kernel::pipe::read(id, out);
+            unsafe { crate::arch::x86_64::io::cli(); }
+            res
+        }
         Target::Socket(id) => {
             // Сеть ждёт кадры через hlt: на время вызова нужны прерывания.
             unsafe { crate::arch::x86_64::io::sti(); }
@@ -454,6 +541,15 @@ pub fn write(slot: usize, fd: u32, data: &[u8]) -> Result<usize, &'static str> {
     }
     match snap.target {
         Target::Null => Ok(data.len()),
+        Target::Pipe { id, write } => {
+            if !write {
+                return Err("bad file descriptor");
+            }
+            unsafe { crate::arch::x86_64::io::sti(); }
+            let res = crate::kernel::pipe::write(id, data);
+            unsafe { crate::arch::x86_64::io::cli(); }
+            res
+        }
         Target::Socket(id) => {
             unsafe { crate::arch::x86_64::io::sti(); }
             let res = crate::net::socket::send(id, data);
@@ -518,6 +614,7 @@ pub fn fstat(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str
     let kind: u32 = match snap.target {
         Target::Console | Target::Null => 2,
         Target::Socket(_) => 3,
+        Target::Pipe { .. } => 4,
         Target::File => 0,
     };
     out[..4].copy_from_slice(&kind.to_le_bytes());

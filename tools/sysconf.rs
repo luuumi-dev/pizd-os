@@ -22,6 +22,13 @@ struct SystemConfig {
     memory_heap_kb: u32,
     memory_pmm_max_mb: u32,
     boot_timeout_sec: u32,
+    desktop_theme_text: u8,
+    desktop_theme_background: u8,
+    desktop_theme_bar_text: u8,
+    desktop_theme_bar_background: u8,
+    desktop_theme_accent: u8,
+    desktop_clock: bool,
+    desktop_startup_terminals: u32,
 }
 
 impl Default for SystemConfig {
@@ -40,6 +47,13 @@ impl Default for SystemConfig {
             memory_heap_kb: 512,
             memory_pmm_max_mb: 128,
             boot_timeout_sec: 3,
+            desktop_theme_text: 7,
+            desktop_theme_background: 0,
+            desktop_theme_bar_text: 0,
+            desktop_theme_bar_background: 7,
+            desktop_theme_accent: 11,
+            desktop_clock: true,
+            desktop_startup_terminals: 1,
         }
     }
 }
@@ -97,6 +111,18 @@ fn parse_u32(raw: &str, line: usize) -> Result<u32, ParseError> {
     })
 }
 
+/// Атрибут VGA: 0..=15.
+fn parse_color(raw: &str, line: usize) -> Result<u8, ParseError> {
+    let n = parse_u32(raw, line)?;
+    if n > 15 {
+        return Err(ParseError {
+            line,
+            msg: format!("color must be 0..=15, got {}", n),
+        });
+    }
+    Ok(n as u8)
+}
+
 fn parse_bool(raw: &str, line: usize) -> Result<bool, ParseError> {
     match raw.trim() {
         "true" => Ok(true),
@@ -127,7 +153,7 @@ fn parse_toml(src: &str) -> Result<SystemConfig, ParseError> {
                 return Err(ParseError { line: line_no, msg: format!("duplicate section `{}`", section) });
             }
             match section.as_str() {
-                "platform" | "kernel" | "console" | "memory" | "boot" => {}
+                "platform" | "kernel" | "console" | "memory" | "boot" | "desktop" => {}
                 other => {
                     return Err(ParseError {
                         line: line_no,
@@ -183,6 +209,24 @@ fn parse_toml(src: &str) -> Result<SystemConfig, ParseError> {
             "memory.heap_kb" => cfg.memory_heap_kb = parse_u32(val, line_no)?,
             "memory.pmm_max_mb" => cfg.memory_pmm_max_mb = parse_u32(val, line_no)?,
             "boot.timeout_sec" => cfg.boot_timeout_sec = parse_u32(val, line_no)?,
+            "desktop.theme_text" => cfg.desktop_theme_text = parse_color(val, line_no)?,
+            "desktop.theme_background" => cfg.desktop_theme_background = parse_color(val, line_no)?,
+            "desktop.theme_bar_text" => cfg.desktop_theme_bar_text = parse_color(val, line_no)?,
+            "desktop.theme_bar_background" => {
+                cfg.desktop_theme_bar_background = parse_color(val, line_no)?
+            }
+            "desktop.theme_accent" => cfg.desktop_theme_accent = parse_color(val, line_no)?,
+            "desktop.clock" => cfg.desktop_clock = parse_bool(val, line_no)?,
+            "desktop.startup_terminals" => {
+                let n = parse_u32(val, line_no)?;
+                if n > 4 {
+                    return Err(ParseError {
+                        line: line_no,
+                        msg: "desktop.startup_terminals must be 0..=4".into(),
+                    });
+                }
+                cfg.desktop_startup_terminals = n;
+            }
             other => {
                 return Err(ParseError {
                     line: line_no,
@@ -322,7 +366,14 @@ fn generate_boot_artifact(c: &SystemConfig, gen_id: u32, hash: u64, out_path: &P
          pub const SERIAL_BAUD: u32 = {baud};\n\
          pub const HEAP_KB: usize = {heap_kb};\n\
          pub const PMM_MAX_MB: usize = {pmm_mb};\n\
-         pub const HOSTNAME: &str = \"{host}\";\n",
+         pub const HOSTNAME: &str = \"{host}\";\n\
+         pub const DESKTOP_TEXT: u8 = {d_text};\n\
+         pub const DESKTOP_BG: u8 = {d_bg};\n\
+         pub const DESKTOP_BAR_TEXT: u8 = {d_bar_text};\n\
+         pub const DESKTOP_BAR_BG: u8 = {d_bar_bg};\n\
+         pub const DESKTOP_ACCENT: u8 = {d_accent};\n\
+         pub const DESKTOP_CLOCK: bool = {d_clock};\n\
+         pub const DESKTOP_STARTUP_TERMINALS: u32 = {d_startup};\n",
         fmt_ver = BOOT_CONFIG_FORMAT_VERSION,
         gen_id = gen_id,
         hash = hash,
@@ -335,6 +386,13 @@ fn generate_boot_artifact(c: &SystemConfig, gen_id: u32, hash: u64, out_path: &P
         heap_kb = c.memory_heap_kb,
         pmm_mb = c.memory_pmm_max_mb,
         host = c.kernel_hostname,
+        d_text = c.desktop_theme_text,
+        d_bg = c.desktop_theme_background,
+        d_bar_text = c.desktop_theme_bar_text,
+        d_bar_bg = c.desktop_theme_bar_background,
+        d_accent = c.desktop_theme_accent,
+        d_clock = c.desktop_clock,
+        d_startup = c.desktop_startup_terminals,
     );
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;

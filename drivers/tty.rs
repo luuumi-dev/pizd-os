@@ -43,6 +43,10 @@ static HISTORY: IrqSpinLock<HistoryState> = IrqSpinLock::new(HistoryState::new()
 /// Сырое чтение одного нажатия: без разбора escape-последовательностей и без
 /// редактирования строки. Нужно терминальному интерфейсу, которому важен сам
 /// факт нажатия Esc.
+pub fn input_pending() -> bool {
+    keyboard::has_pending() || serial::has_pending()
+}
+
 pub fn read_key_raw() -> u8 {
     loop {
         if let Some(c) = keyboard::try_pop_char() {

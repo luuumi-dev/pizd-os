@@ -406,6 +406,113 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
+                abi::SYS_PIPE => {
+                    // SYS_PIPE(buf, len): два fd — чтение и запись
+                    let Some(out) = user_buf(tf.rdi, tf.rsi, true) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    if out.len() < 8 {
+                        tf.rax = (-22i64) as u64;
+                        return;
+                    }
+                    let Some(id) = crate::kernel::pipe::create() else {
+                        tf.rax = (-24i64) as u64; // -EMFILE
+                        return;
+                    };
+                    let slot = sched::current_slot();
+                    match (
+                        crate::kernel::vfs::open_pipe(slot, id, false),
+                        crate::kernel::vfs::open_pipe(slot, id, true),
+                    ) {
+                        (Ok(read_fd), Ok(write_fd)) => {
+                            out[..4].copy_from_slice(&read_fd.to_le_bytes());
+                            out[4..8].copy_from_slice(&write_fd.to_le_bytes());
+                            tf.rax = 0;
+                        }
+                        _ => {
+                            crate::kernel::pipe::close_reader(id);
+                            crate::kernel::pipe::close_writer(id);
+                            tf.rax = (-24i64) as u64;
+                        }
+                    }
+                }
+                abi::SYS_DUP2 => {
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::kernel::vfs::dup2(slot, tf.rdi as u32, tf.rsi as u32) {
+                        Ok(()) => 0,
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                abi::SYS_POLL => {
+                    // SYS_POLL(entries, count, timeout_ms) -> маска готовых
+                    let count = tf.rsi as usize;
+                    if count == 0 || count > 64 {
+                        tf.rax = (-22i64) as u64;
+                        return;
+                    }
+                    let Some(bytes) = user_buf(tf.rdi, (count * 8) as u64, false) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let timeout = tf.rdx;
+                    let start = crate::arch::x86_64::pit::jiffies();
+                    loop {
+                        let mut mask = 0u64;
+                        for i in 0..count {
+                            let off = i * 8;
+                            let kind = u32::from_le_bytes([
+                                bytes[off],
+                                bytes[off + 1],
+                                bytes[off + 2],
+                                bytes[off + 3],
+                            ]);
+                            let id = u32::from_le_bytes([
+                                bytes[off + 4],
+                                bytes[off + 5],
+                                bytes[off + 6],
+                                bytes[off + 7],
+                            ]);
+                            let ready = match kind {
+                                abi::POLL_CONSOLE => crate::drivers::tty::input_pending(),
+                                abi::POLL_PIPE_READ => {
+                                    // id — это fd; канал нужно разрешить через таблицу.
+                                    let slot = sched::current_slot();
+                                    match crate::kernel::vfs::pipe_of(slot, id) {
+                                        Some(pipe_id) => crate::kernel::pipe::readable(pipe_id),
+                                        // Не канал чтения — «готов», чтобы read вернул ошибку.
+                                        None => true,
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if ready {
+                                mask |= 1 << i;
+                            }
+                        }
+                        if mask != 0 {
+                            tf.rax = mask;
+                            return;
+                        }
+                        // timeout == 0 — «проверить и вернуться», как в poll(2).
+                        if timeout == 0 {
+                            tf.rax = 0;
+                            return;
+                        }
+                        if crate::arch::x86_64::pit::jiffies().wrapping_sub(start) * 10 >= timeout {
+                            tf.rax = 0;
+                            return;
+                        }
+                        unsafe {
+                            crate::arch::x86_64::io::sti();
+                            crate::arch::x86_64::io::hlt();
+                            crate::arch::x86_64::io::cli();
+                        }
+                    }
+                }
+                abi::SYS_TIME => {
+                    tf.rax = crate::arch::x86_64::pit::jiffies() * 10;
+                }
                 abi::SYS_SCREEN => {
                     // SYS_SCREEN(op, a, b, c)
                     match tf.rdi {

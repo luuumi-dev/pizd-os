@@ -75,6 +75,13 @@ fn pop_pending() -> Option<u8> {
     Some(b)
 }
 
+pub fn has_pending() -> bool {
+    if PENDING.lock().len > 0 {
+        return true;
+    }
+    unsafe { (inb(COM1 + 5) & 0x01) != 0 }
+}
+
 pub fn try_read_byte() -> Option<u8> {
     if let Some(b) = pop_pending() {
         return Some(b);

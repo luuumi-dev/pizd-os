@@ -52,6 +52,7 @@ pub mod kernel {
     pub mod elf;
     pub mod exec;
     pub mod kstack;
+    pub mod pipe;
     pub mod printk;
     pub mod sched;
     pub mod sync;
