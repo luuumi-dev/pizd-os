@@ -5,6 +5,7 @@
 //! нормальной моделью интерфейсов.
 
 pub mod dns;
+pub mod socket;
 pub mod tcp;
 pub mod udp;
 

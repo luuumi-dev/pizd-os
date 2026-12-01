@@ -282,7 +282,9 @@ pub fn send_frame(frame: &[u8]) -> Result<(), &'static str> {
             }
         }
         fence(Ordering::SeqCst);
-        net.tx.last_used = used.add(1).read_volatile();
+        // Ровно одно завершение: сдвигаем счётчик на единицу, а не «догоняем»
+        // used.idx, иначе при двух завершениях между опросами теряется запись.
+        net.tx.last_used = net.tx.last_used.wrapping_add(1);
         let _ = inb(net.io_base + REG_ISR);
     }
     Ok(())
@@ -305,7 +307,10 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
         let id = ((used as *const u8).add(4 + slot * 8) as *const u32).read_volatile();
         let written = ((used as *const u8).add(4 + slot * 8 + 4) as *const u32).read_volatile()
             as usize;
-        net.rx.last_used = idx;
+        // Обрабатываем ровно одно завершение. Если устройство успело добавить
+        // несколько, следующие заберём в следующих вызовах: иначе пропущенные
+        // дескрипторы не вернутся в кольцо и приём деградирует.
+        net.rx.last_used = net.rx.last_used.wrapping_add(1);
         let _ = inb(net.io_base + REG_ISR);
 
         if (id as usize) >= RX_BUFFERS || written <= NET_HDR {

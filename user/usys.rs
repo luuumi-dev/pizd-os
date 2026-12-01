@@ -159,6 +159,64 @@ pub fn fstat(fd: u64, buf: &mut [u8]) -> i64 {
     syscall3(SYS_FSTAT, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+pub fn screen_info() -> (usize, usize) {
+    let packed = syscall3(SYS_SCREEN, SCREEN_INFO, 0, 0) as u64;
+    (((packed >> 16) & 0xFFFF) as usize, (packed & 0xFFFF) as usize)
+}
+
+pub fn screen_blit(x: usize, y: usize, w: usize, h: usize, cells: &[u16]) {
+    let packed = (x as u64) | ((y as u64) << 8) | ((w as u64) << 16) | ((h as u64) << 24);
+    let _ = syscall4(
+        SYS_SCREEN,
+        SCREEN_BLIT,
+        packed,
+        cells.as_ptr() as u64,
+        cells.len() as u64,
+    );
+}
+
+pub fn screen_quiet(on: bool) {
+    let _ = syscall3(SYS_SCREEN, SCREEN_QUIET, on as u64, 0);
+}
+
+pub fn screen_dump(buf: &mut [u8]) -> i64 {
+    syscall3(SYS_SCREEN, SCREEN_DUMP, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+pub fn readkey() -> u8 {
+    syscall3(SYS_READKEY, 0, 0, 0) as u8
+}
+
+pub fn socket_tcp() -> i64 {
+    syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM, 0)
+}
+
+pub fn connect(fd: u64, ip: [u8; 4], port: u16) -> i64 {
+    let be = ((ip[0] as u64) << 24)
+        | ((ip[1] as u64) << 16)
+        | ((ip[2] as u64) << 8)
+        | ip[3] as u64;
+    syscall3(SYS_CONNECT, fd, be, port as u64)
+}
+
+pub fn send(fd: u64, data: &[u8]) -> i64 {
+    syscall3(SYS_SEND, fd, data.as_ptr() as u64, data.len() as u64)
+}
+
+pub fn recv(fd: u64, buf: &mut [u8]) -> i64 {
+    syscall3(SYS_RECV, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+pub fn resolve(name: &str, out: &mut [u8; 4]) -> i64 {
+    syscall4(
+        SYS_RESOLVE,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        out.as_mut_ptr() as u64,
+        4,
+    )
+}
+
 pub fn getuid() -> u64 {
     syscall3(SYS_GETUID, 0, 0, 0) as u64
 }

@@ -1,5 +1,6 @@
 use crate::arch::x86_64::io::outb;
 use crate::kernel::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const VGA_ADDR: usize = 0xB8000;
 pub const ROWS: usize = 25;
@@ -130,6 +131,77 @@ unsafe fn update_hw_cursor(row: usize, col: usize) {
     outb(0x3D5, ((pos >> 8) & 0xFF) as u8);
 }
 
+/// Пока TUI владеет экраном, обычный вывод консоли подавляется, чтобы
+/// сообщения ядра не рвали кадр.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+pub fn set_quiet(on: bool) {
+    QUIET.store(on, Ordering::Relaxed);
+}
+
+pub fn is_quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
+}
+
+/// Копирует прямоугольник ячеек прямо в видеопамять.
+///
+/// Ячейка — u16: младший байт символ, старший атрибут. Для полной строки
+/// используется одно копирование вместо посимвольных записей: TUI
+/// перерисовывается целиком на каждое нажатие, и это должно быть дёшево.
+pub fn blit(x: usize, y: usize, w: usize, h: usize, cells: &[u16]) {
+    if w == 0 || h == 0 || x >= COLS || y >= ROWS {
+        return;
+    }
+    let w = w.min(COLS - x);
+    let h = h.min(ROWS - y);
+    let _guard = VGA.lock();
+    unsafe {
+        let base = VGA_ADDR as *mut u16;
+        if x == 0 && w == COLS {
+            let n = w * h;
+            if cells.len() >= n {
+                core::ptr::copy_nonoverlapping(cells.as_ptr(), base.add(y * COLS), n);
+            }
+            return;
+        }
+        for row in 0..h {
+            for col in 0..w {
+                let cell = *cells.get(row * w + col).unwrap_or(&0x0F20);
+                base.add((y + row) * COLS + x + col).write_volatile(cell);
+            }
+        }
+    }
+}
+
+/// Выгружает видимый экран как текст (для диагностики и тестов).
+pub fn dump_text(out: &mut [u8]) -> usize {
+    let _guard = VGA.lock();
+    let mut n = 0usize;
+    unsafe {
+        let base = VGA_ADDR as *const u16;
+        for row in 0..ROWS {
+            let mut line = [b' '; COLS];
+            let mut len = 0usize;
+            for col in 0..COLS {
+                let cell = base.add(row * COLS + col).read_volatile();
+                let ch = (cell & 0xFF) as u8;
+                line[col] = if ch == 0 { b' ' } else { ch };
+                if ch != b' ' {
+                    len = col + 1;
+                }
+            }
+            let take = len.min(out.len().saturating_sub(n));
+            out[n..n + take].copy_from_slice(&line[..take]);
+            n += take;
+            if n < out.len() {
+                out[n] = b'\n';
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 pub fn init() {
     let mut v = VGA.lock();
     v.color = (crate::sysconf::VGA_BG << 4) | (crate::sysconf::VGA_FG & 0x0F);
@@ -165,6 +237,9 @@ pub fn move_cursor_left(n: usize) {
 }
 
 pub fn write_byte(b: u8) {
+    if is_quiet() {
+        return;
+    }
     VGA.lock().write_byte_inner(b);
 }
 

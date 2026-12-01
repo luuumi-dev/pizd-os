@@ -24,6 +24,13 @@ pub fn load_program(argv: &[&str]) -> Result<elf::LoadedElf, &'static str> {
         return Err("too many arguments");
     }
 
+    // Даже root не запускает файл, у которого нет ни одного x-бита.
+    let st = crate::fs::path::stat(name)?;
+    if st.mode & 0o111 == 0 {
+        return Err("permission denied");
+    }
+    crate::fs::path::check(name, crate::perm::Access::Execute)?;
+
     let buf = kmalloc::kmalloc(EXEC_MAX);
     if buf.is_null() {
         return Err("out of heap");

@@ -552,6 +552,7 @@ pub fn write_file(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'stati
     let parent = fs.resolve(parent_path)?;
 
     let existing = fs.dir_lookup(parent, name).ok();
+    let previous_owner = existing.map(|idx| fs.inode_owner(idx));
     let inode_idx = match existing {
         Some(idx) => idx,
         None => match fs.alloc_inode() {
@@ -590,9 +591,24 @@ pub fn write_file(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'stati
     inode.fill(0);
     inode[I_USED] = 1;
     inode[I_KIND] = kind_byte;
-    put_u16(inode, I_MODE, 0o644);
-    put_u16(inode, I_UID, crate::kernel::sched::current_uid());
-    put_u16(inode, I_GID, crate::kernel::sched::current_gid());
+    // Перезапись сохраняет владельца и права: иначе запись в чужой файл
+    // передавала бы его записавшему.
+    match previous_owner {
+        Some((mode, uid, gid)) => {
+            put_u16(inode, I_MODE, mode);
+            put_u16(inode, I_UID, uid);
+            put_u16(inode, I_GID, gid);
+        }
+        None => {
+            let mode = match kind {
+                FileKind::Binary => 0o755,
+                FileKind::Text => 0o644,
+            };
+            put_u16(inode, I_MODE, mode);
+            put_u16(inode, I_UID, crate::kernel::sched::current_uid());
+            put_u16(inode, I_GID, crate::kernel::sched::current_gid());
+        }
+    }
     put_u16(inode, I_NAMELEN, name.len() as u16);
     inode[I_NAME..I_NAME + name.len()].copy_from_slice(name.as_bytes());
     put_u32(inode, I_SIZE, data.len() as u32);

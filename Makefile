@@ -35,6 +35,8 @@ test: | $(BUILD)
 	./$(BUILD)/perm_tests
 	rustc --edition 2021 --test tests/dns_logic.rs -o $(BUILD)/dns_tests
 	./$(BUILD)/dns_tests
+	rustc --edition 2021 --test tests/net_logic.rs -o $(BUILD)/net_tests
+	./$(BUILD)/net_tests --test-threads=1
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -45,10 +47,10 @@ $(BUILD)/boot.o: arch/x86_64/boot.asm | $(BUILD)
 $(BUILD)/isr.o: arch/x86_64/isr.asm | $(BUILD)
 	nasm -f elf64 $< -o $@
 
-USER_PROGS := hello ucat uedit ush spin uexec ufork usig
+USER_PROGS := hello ucat uedit ush spin uexec ufork usig uhttp utui ufd
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .elf,$(USER_PROGS)))
 
-$(BUILD)/lib%.a: user/%.rs user/usys.rs Makefile | $(BUILD)
+$(BUILD)/lib%.a: user/%.rs user/usys.rs abi.rs Makefile | $(BUILD)
 	rustc --edition 2021 --crate-type=staticlib -O \
 		-C panic=abort -C no-redzone=yes -C relocation-model=static \
 		user/$*.rs -o $@
@@ -56,7 +58,8 @@ $(BUILD)/lib%.a: user/%.rs user/usys.rs Makefile | $(BUILD)
 $(BUILD)/%.elf: $(BUILD)/lib%.a
 	ld -m elf_x86_64 -Ttext=0x40001000 -nostdlib --gc-sections -e _start $< -o $@
 
-$(BUILD)/libkernel.a: lib.rs Makefile $(BUILD)/sysconf_gen.rs $(USER_ELFS) $(shell find arch drivers fs init kernel mm -name '*.rs') | $(BUILD)
+KERNEL_SOURCES := $(shell find arch drivers fs init kernel mm net -name '*.rs') abi.rs perm.rs
+$(BUILD)/libkernel.a: lib.rs Makefile $(BUILD)/sysconf_gen.rs $(USER_ELFS) $(KERNEL_SOURCES) | $(BUILD)
 	rustc --edition 2021 --crate-type=staticlib -O \
 		-C panic=abort -C no-redzone=yes -C relocation-model=static -C code-model=kernel \
 		lib.rs -o $@

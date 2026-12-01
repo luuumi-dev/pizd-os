@@ -98,6 +98,32 @@ pub const SYS_CHMOD: u64 = 25;
 /// `signal(sig, disposition)` — SIG_DFL или SIG_IGN
 pub const SYS_SIGNAL: u64 = 26;
 
+// --- Сеть ---
+/// `socket(domain, type, protocol) -> fd` (пока только AF_INET/SOCK_STREAM)
+pub const SYS_SOCKET: u64 = 27;
+/// `connect(fd, ip_be, port) -> 0`
+pub const SYS_CONNECT: u64 = 28;
+/// `send(fd, buf, len) -> n`
+pub const SYS_SEND: u64 = 29;
+/// `recv(fd, buf, len) -> n`
+pub const SYS_RECV: u64 = 30;
+/// `resolve(name, name_len, buf, len) -> 0`, в buf пишутся 4 байта IPv4
+pub const SYS_RESOLVE: u64 = 31;
+
+pub const AF_INET: u64 = 2;
+pub const SOCK_STREAM: u64 = 1;
+
+// --- Экран и ввод для терминального интерфейса ---
+/// `screen(op, a, b, c)`: 0=INFO, 1=BLIT, 2=QUIET, 3=DUMP
+pub const SYS_SCREEN: u64 = 32;
+/// `readkey() -> код`: ASCII или 0x80+ для стрелок/спецклавиш
+pub const SYS_READKEY: u64 = 33;
+
+pub const SCREEN_INFO: u64 = 0;
+pub const SCREEN_BLIT: u64 = 1;
+pub const SCREEN_QUIET: u64 = 2;
+pub const SCREEN_DUMP: u64 = 3;
+
 // --- Диагностика и временные расширения (128..=255) ---
 /// `ps(buf, len) -> bytes`
 pub const SYS_PS: u64 = 128;
@@ -145,6 +171,13 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_SETGID, name: "setgid", argc: 1, implemented: true },
     SyscallSpec { num: SYS_CHMOD, name: "chmod", argc: 3, implemented: true },
     SyscallSpec { num: SYS_SIGNAL, name: "signal", argc: 2, implemented: true },
+    SyscallSpec { num: SYS_SOCKET, name: "socket", argc: 3, implemented: true },
+    SyscallSpec { num: SYS_CONNECT, name: "connect", argc: 3, implemented: true },
+    SyscallSpec { num: SYS_SEND, name: "send", argc: 3, implemented: true },
+    SyscallSpec { num: SYS_RECV, name: "recv", argc: 3, implemented: true },
+    SyscallSpec { num: SYS_RESOLVE, name: "resolve", argc: 4, implemented: true },
+    SyscallSpec { num: SYS_SCREEN, name: "screen", argc: 4, implemented: true },
+    SyscallSpec { num: SYS_READKEY, name: "readkey", argc: 0, implemented: true },
     SyscallSpec { num: SYS_PS, name: "ps", argc: 2, implemented: true },
     SyscallSpec { num: SYS_LIST, name: "list", argc: 4, implemented: true },
     SyscallSpec { num: SYS_FREAD, name: "fread", argc: 4, implemented: true },

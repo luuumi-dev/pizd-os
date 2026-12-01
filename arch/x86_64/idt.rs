@@ -170,7 +170,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
         128 => {
             let from_user = (tf.cs & 3) == 3;
             match tf.rax {
-                abi::SYS_WRITE => {
+                abi::SYS_WRITE | abi::SYS_SEND => {
                     // SYS_WRITE(fd, buf, len) через таблицу дескрипторов
                     let fd = tf.rdi as u32;
                     let ptr = tf.rsi;
@@ -326,6 +326,113 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => tf.rax = fs_errno(e),
                     }
                 }
+                abi::SYS_SOCKET => {
+                    // SYS_SOCKET(domain, type, protocol) -> fd
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::net::socket::create(tf.rdi, tf.rsi) {
+                        Ok(id) => match crate::kernel::vfs::open_socket(slot, id) {
+                            Ok(fd) => fd as u64,
+                            Err(e) => {
+                                crate::net::socket::close(id);
+                                fs_errno(e)
+                            }
+                        },
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                abi::SYS_CONNECT => {
+                    // SYS_CONNECT(fd, ip_be, port)
+                    let slot = sched::current_slot();
+                    let Some(id) = crate::kernel::vfs::socket_of(slot, tf.rdi as u32) else {
+                        tf.rax = (-9i64) as u64; // -EBADF
+                        return;
+                    };
+                    let be = tf.rsi as u32;
+                    let ip = [
+                        (be >> 24) as u8,
+                        (be >> 16) as u8,
+                        (be >> 8) as u8,
+                        be as u8,
+                    ];
+                    unsafe { crate::arch::x86_64::io::sti(); }
+                    let res = crate::net::socket::connect(id, ip, tf.rdx as u16);
+                    unsafe { crate::arch::x86_64::io::cli(); }
+                    tf.rax = match res {
+                        Ok(()) => 0,
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                abi::SYS_RESOLVE => {
+                    // SYS_RESOLVE(name, name_len, buf, len) -> 0, 4 байта IPv4
+                    let Some(name) = user_path(tf.rdi, tf.rsi) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let Some(out) = user_buf(tf.rdx, tf.r10, true) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    if out.len() < 4 {
+                        tf.rax = (-22i64) as u64;
+                        return;
+                    }
+                    crate::drivers::virtio_net::init();
+                    unsafe { crate::arch::x86_64::io::sti(); }
+                    let res = crate::net::dns::resolve(name);
+                    unsafe { crate::arch::x86_64::io::cli(); }
+                    tf.rax = match res {
+                        Ok(ip) => {
+                            out[..4].copy_from_slice(&ip);
+                            0
+                        }
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                abi::SYS_SCREEN => {
+                    // SYS_SCREEN(op, a, b, c)
+                    match tf.rdi {
+                        abi::SCREEN_INFO => {
+                            tf.rax = ((crate::drivers::vga::ROWS as u64) << 16)
+                                | crate::drivers::vga::COLS as u64;
+                        }
+                        abi::SCREEN_BLIT => {
+                            let packed = tf.rsi as u32;
+                            let x = (packed & 0xFF) as usize;
+                            let y = ((packed >> 8) & 0xFF) as usize;
+                            let w = ((packed >> 16) & 0xFF) as usize;
+                            let h = ((packed >> 24) & 0xFF) as usize;
+                            let count = tf.r10 as usize;
+                            let Some(bytes) = user_buf(tf.rdx, (count * 2) as u64, false) else {
+                                tf.rax = (-14i64) as u64;
+                                return;
+                            };
+                            let cells = unsafe {
+                                core::slice::from_raw_parts(bytes.as_ptr() as *const u16, count)
+                            };
+                            crate::drivers::vga::blit(x, y, w, h, cells);
+                            tf.rax = 0;
+                        }
+                        abi::SCREEN_QUIET => {
+                            crate::drivers::vga::set_quiet(tf.rsi != 0);
+                            tf.rax = 0;
+                        }
+                        abi::SCREEN_DUMP => {
+                            let Some(out) = user_buf(tf.rsi, tf.rdx, true) else {
+                                tf.rax = (-14i64) as u64;
+                                return;
+                            };
+                            tf.rax = crate::drivers::vga::dump_text(out) as u64;
+                        }
+                        _ => tf.rax = (-22i64) as u64,
+                    }
+                }
+                abi::SYS_READKEY => {
+                    // Блокирующее чтение одного нажатия: TUI не хочет построчный ввод.
+                    unsafe { crate::arch::x86_64::io::sti(); }
+                    let key = crate::drivers::tty::read_key_raw();
+                    unsafe { crate::arch::x86_64::io::cli(); }
+                    tf.rax = key as u64;
+                }
                 abi::SYS_GETUID => {
                     tf.rax = sched::current_uid() as u64;
                 }
@@ -375,7 +482,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
-                abi::SYS_READ => {
+                abi::SYS_READ | abi::SYS_RECV => {
                     // SYS_READ(fd, buf, len) через таблицу дескрипторов
                     let fd = tf.rdi as u32;
                     let ptr = tf.rsi;

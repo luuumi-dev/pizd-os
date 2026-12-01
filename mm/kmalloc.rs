@@ -109,6 +109,44 @@ pub fn kfree(ptr: *mut u8) {
     }
 }
 
+/// Проверяет целостность списка блоков. Возвращает число блоков или адрес
+/// первого блока с нарушенной меткой/границами.
+pub fn check() -> Result<usize, (usize, usize, usize, usize)> {
+    let h = HEAP.lock();
+    let base = h.mem.as_ptr() as usize;
+    let end = base + HEAP_SIZE;
+    let mut count = 0usize;
+    let mut cur = h.head;
+    let mut prev = 0usize;
+    let mut prev_size = 0usize;
+    unsafe {
+        while !cur.is_null() {
+            let addr = cur as usize;
+            if addr < base || addr + core::mem::size_of::<Block>() > end {
+                return Err((addr, prev, prev_size, base));
+            }
+            if (*cur).magic != BLOCK_MAGIC {
+                return Err((addr, prev, prev_size, base));
+            }
+            let next = (*cur).next;
+            if !next.is_null() {
+                let next_addr = next as usize;
+                if next_addr <= addr || next_addr >= end {
+                    return Err((addr, prev, prev_size, base));
+                }
+                if addr + core::mem::size_of::<Block>() + (*cur).size > next_addr {
+                    return Err((addr, prev, prev_size, base));
+                }
+            }
+            prev = addr;
+            prev_size = (*cur).size;
+            count += 1;
+            cur = next;
+        }
+    }
+    Ok(count)
+}
+
 pub fn stats() -> (usize, usize) {
     let h = HEAP.lock();
     unsafe {

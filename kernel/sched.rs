@@ -4,8 +4,18 @@ use crate::kernel::sync::{without_interrupts, IrqSpinLock};
 use crate::mm::{kmalloc::{kfree, kmalloc}, vmm};
 
 const MAX_TASKS: usize = 8;
+/// Метка в начале стека задачи: переполнение вниз её затирает.
+const STACK_MAGIC: u64 = 0x5354_4143_4B5F_4F4B; // "STACK_OK"
+
+unsafe fn arm_stack_guard(base: *mut u8) {
+    if !base.is_null() {
+        (base as *mut u64).write_volatile(STACK_MAGIC);
+    }
+}
 const NAME_MAX: usize = 16;
-const STACK_SIZE: usize = 16384;
+// Стек задачи. Сетевой путь держит несколько буферов по 1.5-2 КиБ вложенно,
+// поэтому 16 КиБ не хватало: переполнение затирало соседний блок кучи.
+const STACK_SIZE: usize = 32768;
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum TaskState {
@@ -287,6 +297,7 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
     if stack_base.is_null() {
         return None;
     }
+    unsafe { arm_stack_guard(stack_base); }
 
     let kstack_top = ((stack_base as u64) + (STACK_SIZE as u64)) & !0xF;
     let mut sp = kstack_top - 8;
@@ -369,6 +380,7 @@ pub fn spawn_user(
     if stack_base.is_null() {
         return None;
     }
+    unsafe { arm_stack_guard(stack_base); }
 
     let kstack_top = ((stack_base as u64) + (STACK_SIZE as u64)) & !0xF;
     let mut sp = kstack_top - 8;
@@ -448,6 +460,7 @@ pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
     if stack_base.is_null() {
         return None;
     }
+    unsafe { arm_stack_guard(stack_base); }
     let kstack_top = ((stack_base as u64) + (STACK_SIZE as u64)) & !0xF;
     let mut sp = kstack_top;
     unsafe {
@@ -627,6 +640,24 @@ pub fn set_current_gid(gid: u16) {
     let mut s = SCHED.lock();
     let cur = s.current;
     s.tasks[cur].gid = gid;
+}
+
+/// Проверяет метки стеков всех задач. Возвращает число проверенных или PID
+/// задачи, чей стек переполнен.
+pub fn check_stacks() -> Result<usize, u32> {
+    let s = SCHED.lock();
+    let mut checked = 0usize;
+    for task in s.tasks.iter() {
+        if task.kstack_base.is_null() || task.state == TaskState::Unused {
+            continue;
+        }
+        checked += 1;
+        let magic = unsafe { (task.kstack_base as *const u64).read_volatile() };
+        if magic != STACK_MAGIC {
+            return Err(task.pid);
+        }
+    }
+    Ok(checked)
 }
 
 pub fn current_slot() -> usize {

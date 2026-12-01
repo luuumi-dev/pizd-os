@@ -32,6 +32,8 @@ enum Target {
     File,
     Console,
     Null,
+    /// Сетевой сокет: номер во внутренней таблице.
+    Socket(u8),
 }
 
 #[derive(Copy, Clone)]
@@ -150,6 +152,9 @@ impl Tables {
         }
         self.ofds[idx].refs = self.ofds[idx].refs.saturating_sub(1);
         if self.ofds[idx].refs == 0 {
+            if let Target::Socket(id) = self.ofds[idx].target {
+                crate::net::socket::close(id);
+            }
             self.ofds[idx] = OpenFile::empty();
         }
     }
@@ -312,6 +317,46 @@ pub fn open(slot: usize, raw_path: &str, flags: u32) -> Result<u32, &'static str
     }
 }
 
+/// Заводит дескриптор поверх уже созданного сокета.
+pub fn open_socket(slot: usize, socket_id: u8) -> Result<u32, &'static str> {
+    if slot >= MAX_TASKS {
+        return Err("bad task");
+    }
+    let file = OpenFile {
+        used: true,
+        refs: 1,
+        target: Target::Socket(socket_id),
+        path: [0; MAX_PATH],
+        path_len: 0,
+        offset: 0,
+        flags: O_RDWR,
+        size: 0,
+        mode: 0o666,
+        owner: 0,
+        group: 0,
+    };
+    let mut t = VFS.lock();
+    let Some(ofd) = t.alloc_ofd(file) else {
+        return Err("too many open files");
+    };
+    match t.alloc_fd(slot, ofd) {
+        Some(fd) => Ok(fd),
+        None => {
+            t.drop_ofd(ofd as usize);
+            Err("too many open files")
+        }
+    }
+}
+
+/// Номер сокета, если дескриптор ссылается на сокет.
+pub fn socket_of(slot: usize, fd: u32) -> Option<u8> {
+    let t = VFS.lock();
+    match t.snapshot(slot, fd)?.target {
+        Target::Socket(id) => Some(id),
+        _ => None,
+    }
+}
+
 pub fn close(slot: usize, fd: u32) -> Result<(), &'static str> {
     if slot >= MAX_TASKS || fd as usize >= MAX_FD {
         return Err("bad file descriptor");
@@ -331,20 +376,31 @@ pub fn read(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str>
         let t = VFS.lock();
         t.snapshot(slot, fd).ok_or("bad file descriptor")?
     };
-    if snap.target == Target::File
-        && !perm::allowed(
+    if snap.target == Target::File {
+        // Режим самого дескриптора: O_WRONLY не даёт читать.
+        if snap.flags & O_WRONLY != 0 {
+            return Err("bad file descriptor");
+        }
+        if !perm::allowed(
             snap.mode,
             snap.owner,
             snap.group,
             crate::kernel::sched::current_uid(),
             crate::kernel::sched::current_gid(),
             Access::Read,
-        )
-    {
-        return Err("permission denied");
+        ) {
+            return Err("permission denied");
+        }
     }
     match snap.target {
         Target::Null => Ok(0),
+        Target::Socket(id) => {
+            // Сеть ждёт кадры через hlt: на время вызова нужны прерывания.
+            unsafe { crate::arch::x86_64::io::sti(); }
+            let res = crate::net::socket::recv(id, out);
+            unsafe { crate::arch::x86_64::io::cli(); }
+            res
+        }
         Target::Console => {
             // Блокирующее чтение: обработчик int 0x80 работает с IF=0.
             let mut line = [0u8; crate::drivers::tty::LINE_MAX];
@@ -380,20 +436,30 @@ pub fn write(slot: usize, fd: u32, data: &[u8]) -> Result<usize, &'static str> {
         let t = VFS.lock();
         t.snapshot(slot, fd).ok_or("bad file descriptor")?
     };
-    if snap.target == Target::File
-        && !perm::allowed(
+    if snap.target == Target::File {
+        // O_RDONLY не даёт писать, даже если файл доступен на запись.
+        if snap.flags & (O_WRONLY | O_RDWR) == 0 {
+            return Err("bad file descriptor");
+        }
+        if !perm::allowed(
             snap.mode,
             snap.owner,
             snap.group,
             crate::kernel::sched::current_uid(),
             crate::kernel::sched::current_gid(),
             Access::Write,
-        )
-    {
-        return Err("permission denied");
+        ) {
+            return Err("permission denied");
+        }
     }
     match snap.target {
         Target::Null => Ok(data.len()),
+        Target::Socket(id) => {
+            unsafe { crate::arch::x86_64::io::sti(); }
+            let res = crate::net::socket::send(id, data);
+            unsafe { crate::arch::x86_64::io::cli(); }
+            res
+        }
         Target::Console => {
             if let Ok(text) = core::str::from_utf8(data) {
                 crate::printk!("{}", text);
@@ -451,6 +517,7 @@ pub fn fstat(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str
     }
     let kind: u32 = match snap.target {
         Target::Console | Target::Null => 2,
+        Target::Socket(_) => 3,
         Target::File => 0,
     };
     out[..4].copy_from_slice(&kind.to_le_bytes());

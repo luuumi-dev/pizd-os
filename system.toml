@@ -17,7 +17,7 @@ vga_bg = 0
 serial_baud = 38400
 
 [memory]
-heap_kb = 512
+heap_kb = 1024
 pmm_max_mb = 128
 
 [boot]

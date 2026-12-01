@@ -163,8 +163,10 @@ fn cmd_run(args: &str) {
     let argc = crate::kernel::exec::build_argv(name, rest, &mut argv);
     match crate::kernel::exec::spawn_program(&argv[..argc]) {
         Ok(pid) => {
-            // Обычное ожидание: регистрирует передний план и собирает зомби.
-            let code = sched::wait_for(pid).unwrap_or(-1);
+            // Ядерная оболочка ждёт «тихо»: она не должна становиться
+            // передним планом, иначе Ctrl+C в приглашении убивал бы её саму.
+            // Передний план регистрирует та оболочка, которая запускает программу.
+            let code = sched::wait_for_quiet(pid).unwrap_or(-1);
             sched::reap_dead();
             if code != 0 {
                 crate::printk!("run: {} exited with code {}\n", name, code);
@@ -382,6 +384,40 @@ fn cmd_http(args: &str) {
     }
     let _ = crate::net::tcp::close(&mut conn);
     crate::printk!("\nhttp: received {} bytes\n", total);
+}
+
+fn cmd_screendump() {
+    let mut buf = [0u8; 2048];
+    let n = crate::drivers::vga::dump_text(&mut buf);
+    // Вывод только в последовательный порт: экран остаётся как есть.
+    for &byte in &buf[..n] {
+        if byte == b'\n' {
+            crate::drivers::serial::write_byte(b'\r');
+        }
+        crate::drivers::serial::write_byte(byte);
+    }
+}
+
+fn cmd_stackcheck() {
+    match crate::kernel::sched::check_stacks() {
+        Ok(n) => crate::printk!("stacks: {} guards intact\n", n),
+        Err(pid) => crate::printk!("stacks: PID {} overflowed its kernel stack\n", pid),
+    }
+}
+
+fn cmd_heapcheck() {
+    match crate::mm::kmalloc::check() {
+        Ok(blocks) => crate::printk!("heap: {} blocks, list intact\n", blocks),
+        Err((addr, prev, prev_size, base)) => crate::printk!(
+            "heap: corrupted at 0x{:x} (base 0x{:x}), prev 0x{:x} size {}\n",
+            addr,
+            base,
+            prev,
+            prev_size
+        ),
+    }
+    let (used, free) = crate::mm::kmalloc::stats();
+    crate::printk!("heap: used {} B, free {} B\n", used, free);
 }
 
 fn cmd_bench() {
@@ -627,7 +663,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, ping <a.b.c.d>, dns <name>, http <host> [path], run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, stackcheck, heapcheck, screendump, ping <a.b.c.d>, dns <name>, http <host> [path], run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -643,6 +679,12 @@ fn exec_cmd(line: &str) {
         cmd_dns(arg.trim());
     } else if let Some(arg) = cmd.strip_prefix("ping ") {
         cmd_ping(arg.trim());
+    } else if cmd == "stackcheck" {
+        cmd_stackcheck();
+    } else if cmd == "heapcheck" {
+        cmd_heapcheck();
+    } else if cmd == "screendump" {
+        cmd_screendump();
     } else if cmd == "netinfo" {
         cmd_netinfo();
     } else if cmd == "bench" {

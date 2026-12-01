@@ -59,7 +59,7 @@ pub fn stat(path: &str) -> Result<Stat, &'static str> {
                     Some((_, size)) => Ok(Stat {
                         kind: Kind::File,
                         size,
-                        mode: 0o644,
+                        mode: 0o755,
                         uid: 0,
                         gid: 0,
                     }),
@@ -78,8 +78,28 @@ pub fn stat(path: &str) -> Result<Stat, &'static str> {
     }
 }
 
+/// Проверяет право прохода (Execute/Search) по всем родительским каталогам.
+fn check_ancestors(path: &str) -> Result<(), &'static str> {
+    let uid = sched::current_uid();
+    let gid = sched::current_gid();
+    let mut search_from = 0usize;
+    while let Some(offset) = path[search_from..].find('/') {
+        let cut = search_from + offset;
+        let prefix = &path[..cut];
+        if !prefix.is_empty() && prefix != "/" {
+            let st = stat(prefix)?;
+            if !perm::allowed(st.mode, st.uid, st.gid, uid, gid, Access::Execute) {
+                return Err("permission denied");
+            }
+        }
+        search_from = cut + 1;
+    }
+    Ok(())
+}
+
 /// Проверяет доступ текущего процесса к узлу.
 pub fn check(path: &str, want: Access) -> Result<(), &'static str> {
+    check_ancestors(path)?;
     let st = stat(path)?;
     if perm::allowed(st.mode, st.uid, st.gid, sched::current_uid(), sched::current_gid(), want) {
         Ok(())

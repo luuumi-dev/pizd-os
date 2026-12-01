@@ -235,8 +235,15 @@ pub fn is_ready() -> bool {
     BLK.lock().initialized
 }
 
-fn request(sector: u64, buf: &mut [u8], req_type: u32) -> Result<(), &'static str> {
-    let len = buf.len();
+/// Общая передача: работает по указателю, чтобы не копировать 4 КиБ на стек.
+unsafe fn request_raw(
+    sector: u64,
+    ptr: *mut u8,
+    len: usize,
+    req_type: u32,
+) -> Result<(), &'static str> {
+    let write = req_type == VIRTIO_BLK_T_OUT;
+    let flush = req_type == VIRTIO_BLK_T_FLUSH;
     if req_type != VIRTIO_BLK_T_FLUSH && (len == 0 || len > 4096 || len % 512 != 0) {
         return Err("invalid transfer size");
     }
@@ -264,7 +271,7 @@ fn request(sector: u64, buf: &mut [u8], req_type: u32) -> Result<(), &'static st
         });
 
         if write {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), blk.data_phys as *mut u8, len);
+            core::ptr::copy_nonoverlapping(ptr as *const u8, blk.data_phys as *mut u8, len);
         }
         (blk.status_phys as *mut u8).write_volatile(0xFF);
 
@@ -338,35 +345,33 @@ fn request(sector: u64, buf: &mut [u8], req_type: u32) -> Result<(), &'static st
             return Err("virtio-blk I/O error");
         }
         if !write && !flush {
-            core::ptr::copy_nonoverlapping(blk.data_phys as *const u8, buf.as_mut_ptr(), len);
+            core::ptr::copy_nonoverlapping(blk.data_phys as *const u8, ptr, len);
         }
     }
     Ok(())
 }
 
 pub fn read_sector(sector: u64, buf: &mut [u8; 512]) -> Result<(), &'static str> {
-    request(sector, buf, VIRTIO_BLK_T_IN)
+    unsafe { request_raw(sector, buf.as_mut_ptr(), buf.len(), VIRTIO_BLK_T_IN) }
 }
 
 pub fn write_sector(sector: u64, buf: &[u8; 512]) -> Result<(), &'static str> {
-    let mut tmp = *buf;
-    request(sector, &mut tmp, VIRTIO_BLK_T_OUT)
+    unsafe { request_raw(sector, buf.as_ptr() as *mut u8, buf.len(), VIRTIO_BLK_T_OUT) }
 }
 
 /// Читает целый блок файловой системы одним запросом (8 секторов).
 pub fn read_block(sector: u64, buf: &mut [u8; 4096]) -> Result<(), &'static str> {
-    request(sector, buf, VIRTIO_BLK_T_IN)
+    unsafe { request_raw(sector, buf.as_mut_ptr(), buf.len(), VIRTIO_BLK_T_IN) }
 }
 
 pub fn write_block(sector: u64, buf: &[u8; 4096]) -> Result<(), &'static str> {
-    let mut tmp = *buf;
-    request(sector, &mut tmp, VIRTIO_BLK_T_OUT)
+    unsafe { request_raw(sector, buf.as_ptr() as *mut u8, buf.len(), VIRTIO_BLK_T_OUT) }
 }
 
 /// Complete writes to stable storage when the device advertises VIRTIO_BLK_F_FLUSH.
 pub fn flush() -> Result<(), &'static str> {
     let mut unused = [0u8; 512];
-    request(0, &mut unused, VIRTIO_BLK_T_FLUSH)
+    unsafe { request_raw(0, unused.as_mut_ptr(), unused.len(), VIRTIO_BLK_T_FLUSH) }
 }
 
 #[cfg(test)]

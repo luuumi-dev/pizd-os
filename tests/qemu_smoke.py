@@ -152,6 +152,7 @@ def main():
 
     filesystem_test()
     network_test()
+    tui_test()
 
 
 def filesystem_test():
@@ -288,6 +289,12 @@ def filesystem_test():
             assert b'saved /mnt/secret.txt' in out, out
             assert b'mode 600' in vm.command('chmod 600 /mnt/secret.txt')
 
+            # Приватный каталог: файл внутри 0644, но каталог 0700.
+            assert b'created /mnt/private' in vm.command('mkdir /mnt/private')
+            out = vm.write_file('/mnt/private/file.txt', ['private data'])
+            assert b'saved /mnt/private/file.txt' in out, out
+            assert b'mode 700' in vm.command('chmod 700 /mnt/private')
+
             vm.process.stdin.write(b'run ush.elf\n')
             vm.process.stdin.flush()
             vm.until(USH_PROMPT)
@@ -337,9 +344,35 @@ def filesystem_test():
             assert b'uid=0' in out, out
             out = vm.command('cat /mnt/secret.txt')
             assert b'top secret' in out, out
+            assert b'private data' in vm.command('cat /mnt/private/file.txt')
+
+            # Запуск без x-бита запрещён даже root, с x-битом — работает.
+            vm.command('chmod 644 /mnt/hello.elf')
+            out = vm.command('run /mnt/hello.elf')
+            assert b'permission denied' in out, out
+            vm.command('chmod 755 /mnt/hello.elf')
+            out = vm.command('run /mnt/hello.elf')
+            assert b'hello from Rust Ring 3!' in out, out
+
+            # Режим дескриптора: O_RDONLY не пишет, O_WRONLY не читает.
+            out = vm.command('run ufd.elf')
+            assert b'write on O_RDONLY -> -9' in out, out
+            assert b'read on O_WRONLY -> -9' in out, out
+
+            # Перезапись root'ом не должна передавать файл и менять права.
+            vm.send('run uedit.elf /mnt/secret.txt\n')
+            vm.until(b'> ')
+            vm.send('still secret\n.\n')
+            vm.until(USH_PROMPT)
+            out = vm.command('cat /mnt/secret.txt')
+            assert b'still secret' in out, out
+
             out = vm.command('su 1000')
             assert b'uid=1000' in out, out
             out = vm.command('cat /mnt/secret.txt')
+            assert b'permission denied' in out, out
+            # Проход по приватному каталогу закрыт, хотя файл внутри 0644.
+            out = vm.command('cat /mnt/private/file.txt')
             assert b'permission denied' in out, out
             out = vm.command('cat /mnt/big.txt')
             assert b'line-01' in out, out
@@ -411,9 +444,52 @@ def network_test():
         out = vm.command('http example.com /')
         assert b'HTTP/1.' in out, out
         assert b'200 OK' in out, out
+        # То же самое из Ring 3: приложение пользуется сокетами через syscalls.
+        out = vm.command('run uhttp.elf example.com')
+        assert b'uhttp: example.com ->' in out, out
+        assert b'HTTP/1.' in out, out
+        assert b'200 OK' in out, out
+        assert b'uhttp: received' in out, out
+        # Сетевой путь раньше переполнял стек задачи и затирал кучу.
+        out = vm.command('stackcheck')
+        assert b'guards intact' in out, out
+        out = vm.command('heapcheck')
+        assert b'list intact' in out, out
     finally:
         vm.close()
-    print('PASS: virtio-net up, ARP+ICMP ping, UDP DNS, TCP+HTTP GET to example.com')
+    print('PASS: virtio-net, ping, DNS, HTTP from kernel and from a ring-3 app over sockets')
+
+
+def tui_test():
+    vm = VM('tui')
+    try:
+        vm.boot()
+        vm.to_kernel()
+        vm.process.stdin.write(b'run utui.elf\n')
+        vm.process.stdin.flush()
+        time.sleep(1)
+
+        # 's' выгружает кадр в текстовом виде, поэтому TUI проверяем по serial.
+        vm.send('s')
+        out = vm.until(b'Esc exit')
+        assert b'RUSTOS' in out, out
+        assert b'+- Files' in out, out
+        assert b'tab: Files' in out, out
+
+        # Tab переключает вкладку, второй снимок показывает процессы.
+        vm.send('\t')
+        vm.send('s')
+        out = vm.until(b'Esc exit')
+        assert b'+- Procs' in out, out
+        assert b'PID' in out and b'STATE' in out, out
+        assert b'tab: Procs' in out, out
+
+        # Esc выходит, оболочка возвращается.
+        vm.send('\x1b')
+        vm.until(KERNEL_PROMPT)
+    finally:
+        vm.close()
+    print('PASS: ASCII TUI draws frames, switches tabs, dumps the screen, exits on Esc')
 
 
 if __name__ == '__main__':
