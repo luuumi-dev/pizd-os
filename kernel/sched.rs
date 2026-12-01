@@ -142,6 +142,24 @@ pub fn request_interrupt() {
 extern "C" {
     fn switch_to(old_rsp: *mut u64, new_rsp: u64);
     fn enter_ring3(entry_rip: u64, user_rsp: u64, argc: u64, argv: u64) -> !;
+    fn fork_return() -> !;
+}
+
+/// Пользовательский контекст в момент системного вызова: из него собирается
+/// кадр, в который вернётся ребёнок после fork.
+#[derive(Copy, Clone)]
+pub struct UserContext {
+    pub rip: u64,
+    pub rsp: u64,
+    pub rflags: u64,
+    pub cs: u64,
+    pub ss: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
 }
 
 #[no_mangle]
@@ -400,6 +418,87 @@ pub fn spawn_user(
         crate::kernel::vfs::init_task(slot);
     }
     pid_opt
+}
+
+/// Создаёт процесс-копию: собственный kstack с кадром switch_to + iretq,
+/// отдельное (уже склонированное) адресное пространство.
+pub fn fork_from(context: UserContext, pml4_phys: u64) -> Option<(u32, usize)> {
+    let parent = current_pid();
+    let uid = current_uid();
+    let gid = current_gid();
+
+    let stack_base = kmalloc(STACK_SIZE);
+    if stack_base.is_null() {
+        return None;
+    }
+    let kstack_top = ((stack_base as u64) + (STACK_SIZE as u64)) & !0xF;
+    let mut sp = kstack_top;
+    unsafe {
+        let mut push = |val: u64| {
+            sp -= 8;
+            *(sp as *mut u64) = val;
+        };
+        // Порядок обратен pop'ам switch_to: сначала кадр iretq (старшие адреса),
+        // затем адрес возврата, затем регистры rbp..r15 — r15 окажется младшим.
+        push(context.ss);
+        push(context.rsp);
+        push(context.rflags);
+        push(context.cs);
+        push(context.rip);
+        push(fork_return as *const () as u64);
+        push(context.rbp);
+        push(context.rbx);
+        push(context.r12);
+        push(context.r13);
+        push(context.r14);
+        push(context.r15);
+    }
+
+    let mut old_reap = core::ptr::null_mut();
+    let mut old_cr3 = 0u64;
+    let mut new_slot = None;
+    let pid_opt = {
+        let mut s = SCHED.lock();
+        if let Some((i, reap, cr3)) = alloc_slot_and_reap(&mut s) {
+            old_reap = reap;
+            old_cr3 = cr3;
+            new_slot = Some(i);
+            let pid = s.next_pid;
+            s.next_pid += 1;
+            s.tasks[i] = TaskStruct {
+                pid,
+                name: name_of("fork").0,
+                name_len: name_of("fork").1,
+                state: TaskState::Ready,
+                rsp: sp,
+                cr3: pml4_phys,
+                kstack_base: stack_base,
+                kstack_top,
+                ticks: 0,
+                exit_code: 0,
+                uid,
+                gid,
+                parent,
+            };
+            Some(pid)
+        } else {
+            None
+        }
+    };
+
+    if !old_reap.is_null() {
+        kfree(old_reap);
+    }
+    if old_cr3 != 0 && old_cr3 != vmm::kernel_pml4() {
+        vmm::destroy_user_pml4(old_cr3);
+    }
+    match (pid_opt, new_slot) {
+        (Some(pid), Some(slot)) => Some((pid, slot)),
+        _ => {
+            kfree(stack_base);
+            None
+        }
+    }
 }
 
 pub fn current_uid() -> u16 {

@@ -189,6 +189,27 @@ pub fn init_task(slot: usize) {
     t.fds[slot][2] = ofd;
 }
 
+/// Копирует таблицу дескрипторов при fork: открытые файлы общие (refs++),
+/// поэтому смещение у родителя и ребёнка одно и то же — как в POSIX.
+pub fn fork_task(parent: usize, child: usize) {
+    if parent >= MAX_TASKS || child >= MAX_TASKS {
+        return;
+    }
+    let mut t = VFS.lock();
+    t.fds[child] = t.fds[parent];
+    for fd in 0..MAX_FD {
+        let ofd = t.fds[child][fd];
+        if ofd == u16::MAX {
+            continue;
+        }
+        if let Some(o) = t.ofds.get_mut(ofd as usize) {
+            if o.used {
+                o.refs += 1;
+            }
+        }
+    }
+}
+
 /// Закрывает все дескрипторы задачи при её завершении.
 pub fn close_all(slot: usize) {
     if slot >= MAX_TASKS {

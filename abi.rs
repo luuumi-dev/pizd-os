@@ -118,7 +118,7 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_WAITPID, name: "waitpid", argc: 2, implemented: true },
     SyscallSpec { num: SYS_SPAWN, name: "spawn", argc: 4, implemented: true },
     SyscallSpec { num: SYS_KILL, name: "kill", argc: 2, implemented: true },
-    SyscallSpec { num: SYS_FORK, name: "fork", argc: 0, implemented: false },
+    SyscallSpec { num: SYS_FORK, name: "fork", argc: 0, implemented: true },
     SyscallSpec { num: SYS_EXECVE, name: "execve", argc: 4, implemented: true },
     SyscallSpec { num: SYS_CHDIR, name: "chdir", argc: 2, implemented: false },
     SyscallSpec { num: SYS_GETCWD, name: "getcwd", argc: 2, implemented: false },

@@ -306,4 +306,5 @@ pub fn seed() {
     write_file("ush.elf", include_bytes!("../build/ush.elf"), FileKind::Binary);
     write_file("spin.elf", include_bytes!("../build/spin.elf"), FileKind::Binary);
     write_file("uexec.elf", include_bytes!("../build/uexec.elf"), FileKind::Binary);
+    write_file("ufork.elf", include_bytes!("../build/ufork.elf"), FileKind::Binary);
 }

@@ -80,6 +80,10 @@ pub unsafe fn arg(argc: u64, argv: *const *const u8, i: u64, out: &mut [u8]) -> 
     Some(bytes.len())
 }
 
+pub fn fork() -> i64 {
+    syscall3(SYS_FORK, 0, 0, 0)
+}
+
 pub fn execve(path: &str, args: &str) -> i64 {
     syscall4(
         SYS_EXECVE,

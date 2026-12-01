@@ -246,6 +246,41 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 abi::SYS_GETPID => {
                     tf.rax = sched::current_pid() as u64;
                 }
+                abi::SYS_FORK => {
+                    // SYS_FORK() -> pid ребёнка (0 в ребёнке)
+                    let cr3 = unsafe { crate::arch::x86_64::io::read_cr3() } & 0x000F_FFFF_FFFF_F000;
+                    if cr3 == crate::mm::vmm::kernel_pml4() {
+                        tf.rax = (-11i64) as u64; // -EAGAIN: ядерная задача не форкается
+                        return;
+                    }
+                    let Some(new_cr3) = crate::mm::vmm::clone_user_pml4(cr3) else {
+                        tf.rax = (-12i64) as u64; // -ENOMEM
+                        return;
+                    };
+                    let ctx = sched::UserContext {
+                        rip: tf.rip,
+                        rsp: tf.rsp,
+                        rflags: tf.rflags,
+                        cs: tf.cs,
+                        ss: tf.ss,
+                        rbp: tf.rbp,
+                        rbx: tf.rbx,
+                        r12: tf.r12,
+                        r13: tf.r13,
+                        r14: tf.r14,
+                        r15: tf.r15,
+                    };
+                    match sched::fork_from(ctx, new_cr3) {
+                        Some((pid, slot)) => {
+                            crate::kernel::vfs::fork_task(sched::current_slot(), slot);
+                            tf.rax = pid as u64;
+                        }
+                        None => {
+                            crate::mm::vmm::destroy_user_pml4(new_cr3);
+                            tf.rax = (-12i64) as u64;
+                        }
+                    }
+                }
                 abi::SYS_EXECVE => {
                     // SYS_EXECVE(path, path_len, args, args_len) — заменяет образ
                     let Some(path) = user_path(tf.rdi, tf.rsi) else {

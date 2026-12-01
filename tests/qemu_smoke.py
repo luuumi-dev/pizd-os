@@ -225,6 +225,11 @@ def filesystem_test():
             assert b'uexec: before exec' in out, out
             assert b'hello from Rust Ring 3!' in out, out
             assert out.count(b'before exec') == 1, out
+            # fork: отдельные pid, изоляция памяти, код выхода ребёнка.
+            out = vm.command('run ufork.elf')
+            assert b'child: pid=' in out and b'counter=99' in out, out
+            assert b'status=7' in out, out
+            assert b'counter=1' in out, out
             vm.send('run ucat.elf\n')
             vm.until(b'file: ')
             vm.send('/mnt/u.txt\n')
@@ -312,6 +317,12 @@ def filesystem_test():
             assert b'uexec: before exec' in out, out
             assert b'hello from Rust Ring 3!' in out, out
             assert out.count(b'before exec') == 1, out
+            # fork: отдельные pid, изоляция памяти, код выхода ребёнка.
+            out = vm.command('run ufork.elf')
+            assert b'child: pid=' in out and b'counter=99' in out, out
+            assert b'status=7' in out, out
+            assert b'counter=1' in out, out
+            assert b'[exit 0]' in out, out
             # Sequential reads through a descriptor: the file is larger than the
             # 512-byte buffer, so cat must continue from the updated offset.
             out = vm.command('cat /mnt/big.txt')

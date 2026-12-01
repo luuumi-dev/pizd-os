@@ -115,6 +115,13 @@ switch_to:
     pop rbp
     ret
 
+; Возврат в user mode для процесса, созданного fork.
+; Кадр iretq уже лежит на стеке; rax=0 — значение, которое увидит ребёнок.
+global fork_return
+fork_return:
+    xor eax, eax
+    iretq
+
 global load_idt_asm
 load_idt_asm:
     lidt [rdi]

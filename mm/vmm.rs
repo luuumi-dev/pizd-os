@@ -249,6 +249,93 @@ pub fn create_user_pml4() -> Option<u64> {
     Some(new_pml4_phys)
 }
 
+/// Копирует пользовательское адресное пространство целиком (eager copy).
+///
+/// COW здесь нет намеренно: при 8 задачах экономия меньше мегабайта, а
+/// refcount'ы на PTE и разбор COW-#PF дали бы больше отказов, чем пользы.
+/// Общий остаётся только ядерный `PDPT[0]`.
+pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
+    let _guard = VMM_LOCK.lock();
+    unsafe {
+        let new_pml4 = pmm::alloc_frame()?;
+        let new_pdpt = match pmm::alloc_frame() {
+            Some(f) => f,
+            None => {
+                pmm::free_frame(new_pml4);
+                return None;
+            }
+        };
+        let dst_pml4 = phys_to_table(new_pml4);
+        dst_pml4.entries.fill(0);
+        let dst_pdpt = phys_to_table(new_pdpt);
+        dst_pdpt.entries.fill(0);
+
+        let src = phys_to_table(src_pml4 & ADDR_MASK);
+        let src_pdpt_entry = src.entries[0];
+        if (src_pdpt_entry & PAGE_PRESENT) == 0 {
+            pmm::free_frame(new_pdpt);
+            pmm::free_frame(new_pml4);
+            return None;
+        }
+        let src_pdpt = phys_to_table(src_pdpt_entry & ADDR_MASK);
+        // Общая только запись ядра 0..1GiB.
+        dst_pdpt.entries[0] = src_pdpt.entries[0] & !PAGE_USER;
+        dst_pml4.entries[0] =
+            (new_pdpt & ADDR_MASK) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+
+        for i3 in 1..512 {
+            let e3 = src_pdpt.entries[i3];
+            if (e3 & PAGE_PRESENT) == 0 {
+                continue;
+            }
+            if (e3 & PAGE_HUGE) != 0 {
+                // 1 GiB пользовательские страницы не поддерживаются.
+                return None;
+            }
+            let Some(new_pd) = pmm::alloc_frame() else {
+                return None;
+            };
+            let dst_pd = phys_to_table(new_pd);
+            dst_pd.entries.fill(0);
+            dst_pdpt.entries[i3] = (new_pd & ADDR_MASK) | (e3 & 0xFFF);
+
+            let src_pd = phys_to_table(e3 & ADDR_MASK);
+            for i2 in 0..512 {
+                let e2 = src_pd.entries[i2];
+                if (e2 & PAGE_PRESENT) == 0 || (e2 & PAGE_HUGE) != 0 {
+                    continue;
+                }
+                let Some(new_pt) = pmm::alloc_frame() else {
+                    return None;
+                };
+                let dst_pt = phys_to_table(new_pt);
+                dst_pt.entries.fill(0);
+                dst_pd.entries[i2] = (new_pt & ADDR_MASK) | (e2 & 0xFFF);
+
+                let src_pt = phys_to_table(e2 & ADDR_MASK);
+                for i1 in 0..512 {
+                    let e1 = src_pt.entries[i1];
+                    if (e1 & PAGE_PRESENT) == 0 {
+                        continue;
+                    }
+                    let Some(new_frame) = pmm::alloc_frame() else {
+                        return None;
+                    };
+                    core::ptr::copy_nonoverlapping(
+                        (e1 & ADDR_MASK) as *const u8,
+                        new_frame as *mut u8,
+                        4096,
+                    );
+                    // Флаги: младшие 12 бит плюс NX (бит 63).
+                    dst_pt.entries[i1] =
+                        (new_frame & ADDR_MASK) | (e1 & 0xFFF) | (e1 & PAGE_NO_EXECUTE);
+                }
+            }
+        }
+        Some(new_pml4)
+    }
+}
+
 pub fn map_page_in(pml4_phys: u64, virt: u64, phys: u64, flags: u64) -> Result<(), VmmError> {
     if (virt & 0xFFF) != 0 || (phys & 0xFFF) != 0 {
         return Err(VmmError::UnalignedAddress);
