@@ -348,6 +348,15 @@ fn cmd_bench() {
         (SIZE as u128 * 1_000_000 / (1_048_576u128 * micros(cycles))) as u64
     };
 
+    // Метаданные: сто stat подряд. Без кэша таблицы inode каждый из них
+    // перечитывал два блока с диска.
+    let m0 = unsafe { rdtsc() };
+    for _ in 0..100 {
+        let _ = crate::fs::path::stat("/mnt/bench.bin");
+    }
+    let m1 = unsafe { rdtsc() };
+    let stat_us = micros(m1 - m0);
+
     match (wrote, read) {
         (Ok(()), Ok((n, _))) => {
             crate::printk!(
@@ -358,6 +367,11 @@ fn cmd_bench() {
                 micros(r1 - w1),
                 mbs(r1 - w1),
                 n
+            );
+            crate::printk!(
+                "bench: 100 stat -> {} us total, {} us each\n",
+                stat_us,
+                stat_us / 100
             );
         }
         _ => crate::printk!("bench: failed (is /mnt mounted?)\n"),

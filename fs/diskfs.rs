@@ -129,6 +129,9 @@ pub struct Info {
 struct DiskFsState {
     mounted: bool,
     total_blocks: u64,
+    /// Таблица inode в памяти актуальна. Без этого флага каждый вызов
+    /// перечитывал два блока с диска, хотя меняется таблица редко.
+    table_valid: bool,
     table: [u8; TABLE_BYTES],
     blk: [u8; BLOCK_SIZE],
 }
@@ -138,6 +141,7 @@ impl DiskFsState {
         Self {
             mounted: false,
             total_blocks: 0,
+            table_valid: false,
             table: [0; TABLE_BYTES],
             blk: [0; BLOCK_SIZE],
         }
@@ -190,11 +194,15 @@ impl DiskFsState {
     }
 
     fn load_table(&mut self) -> Result<(), &'static str> {
+        if self.table_valid {
+            return Ok(());
+        }
         for block in 0..TABLE_BLOCKS {
             self.read_block(TABLE_BLOCK + block)?;
             let base = block as usize * BLOCK_SIZE;
             self.table[base..base + BLOCK_SIZE].copy_from_slice(&self.blk);
         }
+        self.table_valid = true;
         Ok(())
     }
 
@@ -438,6 +446,7 @@ pub fn format() -> Result<Info, &'static str> {
     fs.write_block(0)?;
 
     fs.table.fill(0);
+    fs.table_valid = true;
     fs.store_table()?;
 
     // Корневой каталог занимает первый блок данных.
