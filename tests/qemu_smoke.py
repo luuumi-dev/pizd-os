@@ -270,6 +270,19 @@ def filesystem_test():
 
             out = vm.command('pid')
             assert b'pid ' in out, out
+            out = vm.command('ls /')
+            assert b'bin/' in out and b'dev/' in out and b'mnt/' in out, out
+            out = vm.command('ls /bin')
+            assert b'hello.elf' in out and b'ush.elf' in out, out
+            out = vm.command('ls /dev')
+            assert b'console' in out and b'null' in out, out
+            out = vm.command('cd /')
+            out = vm.command('ls')
+            assert b'bin/' in out, out
+            # PATH: имя без '/' ищется в /bin, а не в текущем каталоге.
+            out = vm.command('run hello.elf')
+            assert b'hello from Rust Ring 3!' in out, out
+            out = vm.command('cd /mnt')
             out = vm.command('ls')
             assert b'hello.elf' in out, out
             # ush keeps a 4 KiB read buffer, so a 9 KiB ELF must fail honestly.

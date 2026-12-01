@@ -1,6 +1,7 @@
 use crate::arch::x86_64::{io::reboot_8042, pit};
 use crate::drivers::{tty, vga};
 use crate::fs::diskfs;
+use crate::fs::mount::{self, FsId};
 use crate::fs::path::{disk_path, mkdir as fs_mkdir, read as fs_read, write as fs_write};
 use crate::fs::ramfs::{self, FileKind};
 
@@ -211,28 +212,46 @@ fn cmd_ls(arg: &str) {
         ramfs::list_files();
         return;
     }
-    let Some(inner) = disk_path(arg) else {
-        crate::printk!("ls: {}: no such mount point\n", arg);
+    let mut norm = [0u8; mount::MAX_PATH];
+    let Some((fs_id, rest)) = mount::resolve(arg, &mut norm) else {
+        crate::printk!("ls: {}: path too long\n", arg);
         return;
     };
-    if !diskfs::is_mounted() {
-        crate::printk!("ls: {}: not mounted (use 'mount' or 'mkfs')\n", arg);
-        return;
-    }
-    let mut entries = [diskfs::Entry::empty(); 64];
-    match diskfs::list_dir(inner, &mut entries) {
-        Ok(0) => crate::printk!("{}: empty\n", arg),
-        Ok(n) => {
-            for e in entries.iter().take(n) {
-                let kind = match e.kind {
-                    diskfs::Kind::Dir => "dir ",
-                    diskfs::Kind::Text => "text",
-                    diskfs::Kind::Binary => "bin ",
-                };
-                crate::printk!("  {:<32} {:>7} B  {}\n", e.name_str(), e.size, kind);
+    match fs_id {
+        FsId::Disk => {
+            if !diskfs::is_mounted() {
+                crate::printk!("ls: {}: not mounted (use 'mount' or 'mkfs')\n", arg);
+                return;
+            }
+            let mut entries = [diskfs::Entry::empty(); 64];
+            match diskfs::list_dir(rest, &mut entries) {
+                Ok(0) => crate::printk!("{}: empty\n", arg),
+                Ok(n) => {
+                    for e in entries.iter().take(n) {
+                        let kind = match e.kind {
+                            diskfs::Kind::Dir => "dir ",
+                            diskfs::Kind::Text => "text",
+                            diskfs::Kind::Binary => "bin ",
+                        };
+                        crate::printk!("  {:<32} {:>7} B  {}\n", e.name_str(), e.size, kind);
+                    }
+                }
+                Err(e) => print_fs_error("ls", arg, e),
             }
         }
-        Err(e) => print_fs_error("ls", arg, e),
+        FsId::Dev => {
+            let mut buf = [0u8; 512];
+            let n = crate::fs::root::list_devices(&mut buf);
+            crate::printk!("{}", core::str::from_utf8(&buf[..n]).unwrap_or(""));
+        }
+        FsId::Root => {
+            let mut buf = [0u8; 512];
+            match crate::fs::root::list_text(rest, &mut buf) {
+                Ok(0) => crate::printk!("{}: empty\n", arg),
+                Ok(n) => crate::printk!("{}", core::str::from_utf8(&buf[..n]).unwrap_or("")),
+                Err(e) => print_fs_error("ls", arg, e),
+            }
+        }
     }
 }
 

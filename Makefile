@@ -29,6 +29,8 @@ test: | $(BUILD)
 	./$(BUILD)/abi_tests
 	rustc --edition 2021 --test tests/mount_logic.rs -o $(BUILD)/mount_tests
 	./$(BUILD)/mount_tests
+	rustc --edition 2021 --test tests/root_logic.rs -o $(BUILD)/root_tests
+	./$(BUILD)/root_tests
 
 $(BUILD):
 	mkdir -p $(BUILD)

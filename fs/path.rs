@@ -6,6 +6,7 @@
 use crate::fs::diskfs;
 use crate::fs::mount::{self, FsId, MAX_PATH};
 use crate::fs::ramfs::{self, FileKind};
+use crate::fs::root;
 
 /// Возвращает путь внутри RUSTFS для `/mnt` и `/mnt/...`.
 pub fn disk_path(path: &str) -> Option<&str> {
@@ -24,8 +25,16 @@ pub fn read(path: &str, buf: &mut [u8]) -> Result<(usize, FileKind), &'static st
     let mut norm = [0u8; MAX_PATH];
     match resolve(path, &mut norm)? {
         (FsId::Disk, rest) => diskfs::read_file(rest, buf),
-        (FsId::Root, rest) => ramfs::read_into(rest, buf),
-        (FsId::Dev, _) => Err("devices are not readable this way"),
+        (FsId::Root, rest) => match root::to_ramfs(rest) {
+            Some(name) => ramfs::read_into(name, buf),
+            None => Err("is a directory"),
+        },
+        (FsId::Dev, rest) => match root::device(rest) {
+            Some("null") => Ok((0, FileKind::Text)),
+            Some(_) => Err("device does not support buffered reads"),
+            None if rest.is_empty() => Err("is a directory"),
+            None => Err("no such device"),
+        },
     }
 }
 
@@ -33,14 +42,27 @@ pub fn write(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'static str
     let mut norm = [0u8; MAX_PATH];
     match resolve(path, &mut norm)? {
         (FsId::Disk, rest) => diskfs::write_file(rest, data, kind),
-        (FsId::Root, rest) => {
-            if ramfs::write_file(rest, data, kind) {
-                Ok(())
-            } else {
-                Err("ramfs write failed")
+        (FsId::Root, rest) => match root::to_ramfs(rest) {
+            Some(name) => {
+                if ramfs::write_file(name, data, kind) {
+                    Ok(())
+                } else {
+                    Err("ramfs write failed")
+                }
             }
-        }
-        (FsId::Dev, _) => Err("devices are not writable this way"),
+            None => Err("is a directory"),
+        },
+        (FsId::Dev, rest) => match root::device(rest) {
+            Some("console") | Some("tty") => {
+                // Текстовые устройства принимают байты как есть.
+                if let Ok(text) = core::str::from_utf8(data) {
+                    crate::printk!("{}", text);
+                }
+                Ok(())
+            }
+            Some("null") => Ok(()),
+            _ => Err("no such device"),
+        },
     }
 }
 
@@ -48,13 +70,16 @@ pub fn remove(path: &str) -> Result<(), &'static str> {
     let mut norm = [0u8; MAX_PATH];
     match resolve(path, &mut norm)? {
         (FsId::Disk, rest) => diskfs::remove(rest),
-        (FsId::Root, rest) => {
-            if ramfs::remove_file(rest) {
-                Ok(())
-            } else {
-                Err("not found")
+        (FsId::Root, rest) => match root::to_ramfs(rest) {
+            Some(name) => {
+                if ramfs::remove_file(name) {
+                    Ok(())
+                } else {
+                    Err("not found")
+                }
             }
-        }
+            None => Err("is a directory"),
+        },
         (FsId::Dev, _) => Err("cannot remove a device"),
     }
 }

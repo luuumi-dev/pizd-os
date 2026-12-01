@@ -32,7 +32,7 @@ fn help() {
     print("  kill <pid>      terminate a process\n");
     print("  pid             this process id\n");
     print("  exit            leave the shell\n");
-    print("paths: /mnt/<name> is the disk, other names are RamFS\n");
+    print("paths: / is the root, /bin has programs, /dev has devices, /mnt is the disk\n");
 }
 
 /// Собирает полный путь: абсолютный берётся как есть, относительный — от cwd.
@@ -267,15 +267,13 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                 let mut pbuf = [0u8; PATH_BUF];
                 let prog = rest.split_whitespace().next().unwrap_or("");
                 let args = rest[prog.len()..].trim();
-                let Some(full) = join(cwd_str, prog, &mut pbuf) else {
+                // Имя без '/' ищется в PATH (/bin), иначе трактуется как путь.
+                let base = if prog.contains('/') { cwd_str } else { "/bin" };
+                let Some(full) = join(base, prog, &mut pbuf) else {
                     print("run: bad path\n");
                     continue;
                 };
                 let mut pid = spawn(full, args);
-                if pid == -2 && !prog.starts_with('/') {
-                    // Системные программы лежат в RamFS и адресуются без /mnt.
-                    pid = spawn(prog, args);
-                }
                 if pid < 0 {
                     print_errno(full, pid);
                     continue;

@@ -182,14 +182,12 @@ pub fn write_at(name: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
         }
     };
 
-    let mut new_ptr = core::ptr::null_mut();
     if let Some(cap) = grow_to {
-        let p = kmalloc(cap);
-        if p.is_null() {
+        let new_ptr = kmalloc(cap);
+        if new_ptr.is_null() {
             return Err("out of heap");
         }
-        unsafe { core::ptr::write_bytes(p, 0, cap); }
-        new_ptr = p;
+        unsafe { core::ptr::write_bytes(new_ptr, 0, cap); }
         // Копируем старое содержимое и освобождаем прежний буфер.
         let mut old_ptr = core::ptr::null_mut();
         {
@@ -252,6 +250,25 @@ pub fn remove_file(name: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Записывает имена файлов по одному в строке. Возвращает длину текста.
+pub fn list_names(out: &mut [u8]) -> usize {
+    let fs = RAMFS.lock();
+    let mut n = 0usize;
+    for f in fs.files.iter() {
+        if !f.used {
+            continue;
+        }
+        if n + f.name_len + 1 > out.len() {
+            break;
+        }
+        out[n..n + f.name_len].copy_from_slice(&f.name[..f.name_len]);
+        n += f.name_len;
+        out[n] = b'\n';
+        n += 1;
+    }
+    n
 }
 
 pub fn list_files() {

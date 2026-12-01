@@ -34,6 +34,7 @@ pub mod fs {
     pub mod diskfs;
     pub mod mount;
     pub mod path;
+    pub mod root;
     pub mod ramfs;
     pub mod vfs;
 }

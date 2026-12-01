@@ -300,7 +300,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     sched::reap_dead();
                 }
                 abi::SYS_LIST => {
-                    // SYS_LIST(path_ptr, path_len, buf, len) -> имена через '\n', каталоги с '/'
+                    // SYS_LIST(path, path_len, buf, len) -> имена через '\n', каталоги с '/'
                     let Some(path) = user_path(tf.rdi, tf.rsi) else {
                         tf.rax = (-14i64) as u64;
                         return;
@@ -309,32 +309,48 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         tf.rax = (-14i64) as u64;
                         return;
                     };
-                    let Some(inner) = crate::fs::path::disk_path(path) else {
-                        tf.rax = (-22i64) as u64;
+                    let mut norm = [0u8; crate::fs::mount::MAX_PATH];
+                    let Some((fs_id, rest)) = crate::fs::mount::resolve(path, &mut norm) else {
+                        tf.rax = (-36i64) as u64; // -ENAMETOOLONG
                         return;
                     };
-                    let mut entries = [crate::fs::diskfs::Entry::empty(); 32];
-                    tf.rax = match crate::fs::diskfs::list_dir(inner, &mut entries) {
-                        Ok(n) => {
-                            let mut written = 0usize;
-                            for e in entries.iter().take(n) {
-                                let name = e.name_str().as_bytes();
-                                let suffix: &[u8] = if e.kind == crate::fs::diskfs::Kind::Dir {
-                                    b"/\n"
-                                } else {
-                                    b"\n"
-                                };
-                                if written + name.len() + suffix.len() > out.len() {
-                                    break;
+                    tf.rax = match fs_id {
+                        crate::fs::mount::FsId::Disk => {
+                            let mut entries = [crate::fs::diskfs::Entry::empty(); 32];
+                            match crate::fs::diskfs::list_dir(rest, &mut entries) {
+                                Ok(n) => {
+                                    let mut written = 0usize;
+                                    for e in entries.iter().take(n) {
+                                        let name = e.name_str().as_bytes();
+                                        let suffix: &[u8] =
+                                            if e.kind == crate::fs::diskfs::Kind::Dir {
+                                                b"/\n"
+                                            } else {
+                                                b"\n"
+                                            };
+                                        if written + name.len() + suffix.len() > out.len() {
+                                            break;
+                                        }
+                                        out[written..written + name.len()].copy_from_slice(name);
+                                        written += name.len();
+                                        out[written..written + suffix.len()]
+                                            .copy_from_slice(suffix);
+                                        written += suffix.len();
+                                    }
+                                    written as u64
                                 }
-                                out[written..written + name.len()].copy_from_slice(name);
-                                written += name.len();
-                                out[written..written + suffix.len()].copy_from_slice(suffix);
-                                written += suffix.len();
+                                Err(e) => fs_errno(e),
                             }
-                            written as u64
                         }
-                        Err(e) => fs_errno(e),
+                        crate::fs::mount::FsId::Dev => {
+                            crate::fs::root::list_devices(out) as u64
+                        }
+                        crate::fs::mount::FsId::Root => {
+                            match crate::fs::root::list_text(rest, out) {
+                                Ok(n) => n as u64,
+                                Err(e) => fs_errno(e),
+                            }
+                        }
                     };
                 }
                 abi::SYS_MKDIR => {
