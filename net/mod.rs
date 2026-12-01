@@ -17,7 +17,7 @@ const IPPROTO_ICMP: u8 = 1;
 const ICMP_ECHO_REQUEST: u8 = 8;
 const ICMP_ECHO_REPLY: u8 = 0;
 /// Таймаут ожидания в тиках PIT (100 Гц), то есть одна секунда.
-const TIMEOUT_TICKS: u32 = 100;
+const TIMEOUT_TICKS: u64 = 100;
 
 pub enum Incoming {
     Arp { ip: [u8; 4], mac: [u8; 6] },
@@ -138,7 +138,7 @@ pub fn handle(frame: &[u8]) -> Option<Incoming> {
     }
 }
 
-fn wait_for_frame(deadline_start: u32) -> Option<[u8; 2048]> {
+fn wait_for_frame(deadline_start: u64) -> Option<[u8; 2048]> {
     let mut buf = [0u8; 2048];
     while pit::jiffies().wrapping_sub(deadline_start) < TIMEOUT_TICKS {
         if virtio_net::recv_frame(&mut buf).is_some() {
@@ -150,7 +150,7 @@ fn wait_for_frame(deadline_start: u32) -> Option<[u8; 2048]> {
 }
 
 /// Отправляет ICMP echo и ждёт ответ. Возвращает время в тиках PIT.
-pub fn ping(target: [u8; 4]) -> Result<u32, &'static str> {
+pub fn ping(target: [u8; 4]) -> Result<u64, &'static str> {
     if !virtio_net::is_ready() {
         return Err("no network device");
     }

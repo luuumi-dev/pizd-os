@@ -14,9 +14,11 @@ KERNEL_PROMPT = b'rustos> '
 
 
 class VM:
-    def __init__(self, label, disk=None, readonly=False):
+    def __init__(self, label, disk=None, readonly=False, extra=None):
         args = ['qemu-system-x86_64', '-kernel', 'build/os.elf', '-m', '64M',
                 '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot']
+        if extra:
+            args += extra
         if disk:
             args += ['-drive', f'file={disk},format=raw,if=none,id=testdisk,cache=directsync' +
                      (',readonly=on' if readonly else ''),
@@ -149,6 +151,7 @@ def main():
         print('PASS: VirtIO read/write, bounds, persistence across reboot, read-only disk, adjacent sectors intact')
 
     filesystem_test()
+    network_test()
 
 
 def filesystem_test():
@@ -380,6 +383,27 @@ def filesystem_test():
         finally:
             vm.close()
         print('PASS: ush boots as init, spawns+waits children, ps, Ctrl+C kills a spinning child, exit returns to the kernel shell')
+
+
+def network_test():
+    net = ['-netdev', 'user,id=n0',
+           '-device', 'virtio-net-pci,netdev=n0,disable-modern=on']
+    vm = VM('network', extra=net)
+    try:
+        vm.boot()
+        vm.to_kernel()
+        out = vm.command('netinfo')
+        assert b'virtio-net ready' in out and b'mac=' in out, out
+        # QEMU user networking: шлюз 10.0.2.2 отвечает на ICMP.
+        out = vm.command('ping 10.0.2.2')
+        assert b'reply from 10.0.2.2' in out, out
+        out = vm.command('ping 10.0.2.99')
+        assert b'no ARP reply' in out or b'no ICMP reply' in out, out
+        out = vm.command('ping nonsense')
+        assert b'usage: ping' in out, out
+    finally:
+        vm.close()
+    print('PASS: virtio-net up, ARP+ICMP ping to the gateway, negative cases')
 
 
 if __name__ == '__main__':

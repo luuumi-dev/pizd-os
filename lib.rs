@@ -58,6 +58,8 @@ pub mod kernel {
     pub mod vfs;
 }
 
+pub mod net;
+
 pub mod mm {
     pub mod kmalloc;
     pub mod mem;

@@ -267,6 +267,35 @@ fn cmd_netinfo() {
     );
 }
 
+fn parse_ip(text: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = text.split('.');
+    for slot in out.iter_mut() {
+        *slot = parts.next()?.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+fn cmd_ping(arg: &str) {
+    let Some(ip) = parse_ip(arg) else {
+        crate::printk!("usage: ping <a.b.c.d>\n");
+        return;
+    };
+    crate::drivers::virtio_net::init();
+    crate::printk!(
+        "ping: {} -> {}.{}.{}.{}\n",
+        crate::sysconf::HOSTNAME,
+        ip[0], ip[1], ip[2], ip[3]
+    );
+    match crate::net::ping(ip) {
+        Ok(ticks) => crate::printk!("reply from {}.{}.{}.{} in {} ticks\n", ip[0], ip[1], ip[2], ip[3], ticks),
+        Err(e) => crate::printk!("ping: {}\n", e),
+    }
+}
+
 fn cmd_bench() {
     use crate::arch::x86_64::io::{hlt, rdtsc};
     use crate::arch::x86_64::pit;
@@ -496,7 +525,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, ping <a.b.c.d>, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -506,6 +535,8 @@ fn exec_cmd(line: &str) {
         cmd_block(args, true);
     } else if let Some(name) = cmd.strip_prefix("run ") {
         cmd_run(name.trim());
+    } else if let Some(arg) = cmd.strip_prefix("ping ") {
+        cmd_ping(arg.trim());
     } else if cmd == "netinfo" {
         cmd_netinfo();
     } else if cmd == "bench" {
