@@ -296,6 +296,18 @@ fn cmd_ping(arg: &str) {
     }
 }
 
+fn cmd_dns(arg: &str) {
+    if arg.is_empty() {
+        crate::printk!("usage: dns <name>\n");
+        return;
+    }
+    crate::drivers::virtio_net::init();
+    match crate::net::dns::resolve(arg) {
+        Ok(ip) => crate::printk!("{} -> {}.{}.{}.{}\n", arg, ip[0], ip[1], ip[2], ip[3]),
+        Err(e) => crate::printk!("dns: {}\n", e),
+    }
+}
+
 fn cmd_bench() {
     use crate::arch::x86_64::io::{hlt, rdtsc};
     use crate::arch::x86_64::pit;
@@ -525,7 +537,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, ping <a.b.c.d>, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, ping <a.b.c.d>, dns <name>, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -535,6 +547,8 @@ fn exec_cmd(line: &str) {
         cmd_block(args, true);
     } else if let Some(name) = cmd.strip_prefix("run ") {
         cmd_run(name.trim());
+    } else if let Some(arg) = cmd.strip_prefix("dns ") {
+        cmd_dns(arg.trim());
     } else if let Some(arg) = cmd.strip_prefix("ping ") {
         cmd_ping(arg.trim());
     } else if cmd == "netinfo" {

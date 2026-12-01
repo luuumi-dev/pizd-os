@@ -401,9 +401,14 @@ def network_test():
         assert b'no ARP reply' in out or b'no ICMP reply' in out, out
         out = vm.command('ping nonsense')
         assert b'usage: ping' in out, out
+        # DNS: slirp детерминированно отвечает 127.0.0.1 для localhost.
+        out = vm.command('dns localhost')
+        assert b'-> 127.0.0.1' in out, out
+        out = vm.command('dns bad..name')
+        assert b'dns:' in out, out
     finally:
         vm.close()
-    print('PASS: virtio-net up, ARP+ICMP ping to the gateway, negative cases')
+    print('PASS: virtio-net up, ARP+ICMP ping, UDP DNS resolution, negative cases')
 
 
 if __name__ == '__main__':

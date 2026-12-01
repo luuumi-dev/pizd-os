@@ -33,6 +33,8 @@ test: | $(BUILD)
 	./$(BUILD)/root_tests
 	rustc --edition 2021 --test tests/perm_logic.rs -o $(BUILD)/perm_tests
 	./$(BUILD)/perm_tests
+	rustc --edition 2021 --test tests/dns_logic.rs -o $(BUILD)/dns_tests
+	./$(BUILD)/dns_tests
 
 $(BUILD):
 	mkdir -p $(BUILD)

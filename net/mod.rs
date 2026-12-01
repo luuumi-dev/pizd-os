@@ -4,6 +4,9 @@
 //! 10.0.2.15, шлюз 10.0.2.2. Настраиваемый адрес появится вместе с DHCP и
 //! нормальной моделью интерфейсов.
 
+pub mod dns;
+pub mod udp;
+
 use crate::arch::x86_64::{io::hlt, pit};
 use crate::drivers::virtio_net;
 
@@ -149,27 +152,71 @@ fn wait_for_frame(deadline_start: u64) -> Option<[u8; 2048]> {
     None
 }
 
-/// Отправляет ICMP echo и ждёт ответ. Возвращает время в тиках PIT.
-pub fn ping(target: [u8; 4]) -> Result<u64, &'static str> {
-    if !virtio_net::is_ready() {
-        return Err("no network device");
-    }
-
+/// Разрешает IPv4-адрес в MAC через ARP.
+pub fn resolve_mac(target: [u8; 4]) -> Result<[u8; 6], &'static str> {
     arp_request(target)?;
     let start = pit::jiffies();
-    let mut target_mac = None;
     while pit::jiffies().wrapping_sub(start) < TIMEOUT_TICKS {
         let Some(buf) = wait_for_frame(pit::jiffies()) else {
             break;
         };
         if let Some(Incoming::Arp { ip, mac }) = handle(&buf) {
             if ip == target {
-                target_mac = Some(mac);
-                break;
+                return Ok(mac);
             }
         }
     }
-    let mac = target_mac.ok_or("no ARP reply")?;
+    Err("no ARP reply")
+}
+
+/// Собирает и отправляет IPv4-пакет с заданным протоколом.
+pub fn send_ip(
+    dst_mac: [u8; 6],
+    dst_ip: [u8; 4],
+    proto: u8,
+    payload: &[u8],
+) -> Result<(), &'static str> {
+    if payload.len() > 1400 {
+        return Err("payload too large");
+    }
+    let mut frame = [0u8; 1600];
+    write_eth(&mut frame, dst_mac, ETH_IPV4);
+    let total = 20 + payload.len();
+    let ip = &mut frame[14..34];
+    ip[0] = 0x45;
+    ip[1] = 0;
+    ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&2u16.to_be_bytes());
+    ip[6..8].copy_from_slice(&0u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = proto;
+    ip[10..12].copy_from_slice(&0u16.to_be_bytes());
+    ip[12..16].copy_from_slice(&OUR_IP);
+    ip[16..20].copy_from_slice(&dst_ip);
+    let sum = checksum(&frame[14..34]);
+    frame[24..26].copy_from_slice(&sum.to_be_bytes());
+    frame[34..34 + payload.len()].copy_from_slice(payload);
+    virtio_net::send_frame(&frame[..14 + total])
+}
+
+/// Ждёт кадр до истечения таймаута, начиная с `start`.
+pub fn recv_until(start: u64, buf: &mut [u8; 2048]) -> Option<usize> {
+    while pit::jiffies().wrapping_sub(start) < TIMEOUT_TICKS {
+        if let Some(n) = virtio_net::recv_frame(buf) {
+            return Some(n);
+        }
+        unsafe { hlt(); }
+    }
+    None
+}
+
+/// Отправляет ICMP echo и ждёт ответ. Возвращает время в тиках PIT.
+pub fn ping(target: [u8; 4]) -> Result<u64, &'static str> {
+    if !virtio_net::is_ready() {
+        return Err("no network device");
+    }
+
+    let mac = resolve_mac(target)?;
 
     icmp_echo(mac, target, 1)?;
     let sent = pit::jiffies();
