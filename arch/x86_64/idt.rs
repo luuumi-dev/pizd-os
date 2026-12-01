@@ -121,6 +121,8 @@ fn fs_errno(e: &'static str) -> u64 {
         "no such device" => 6,               // ENXIO
         "device does not support buffered reads" => 19, // ENODEV
         "already exists" => 17,              // EEXIST
+        "permission denied" => 13,           // EACCES
+        "read-only filesystem" => 30,        // EROFS
         _ => 5,
     };
     (-code) as u64
@@ -243,6 +245,55 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 }
                 abi::SYS_GETPID => {
                     tf.rax = sched::current_pid() as u64;
+                }
+                abi::SYS_GETUID => {
+                    tf.rax = sched::current_uid() as u64;
+                }
+                abi::SYS_GETGID => {
+                    tf.rax = sched::current_gid() as u64;
+                }
+                abi::SYS_SETUID => {
+                    let uid = tf.rdi as u16;
+                    let current = sched::current_uid();
+                    if current != 0 && uid != current {
+                        tf.rax = (-1i64) as u64; // -EPERM
+                        return;
+                    }
+                    sched::set_current_uid(uid);
+                    tf.rax = 0;
+                }
+                abi::SYS_SETGID => {
+                    let gid = tf.rdi as u16;
+                    let current = sched::current_uid();
+                    if current != 0 && gid != sched::current_gid() {
+                        tf.rax = (-1i64) as u64;
+                        return;
+                    }
+                    sched::set_current_gid(gid);
+                    tf.rax = 0;
+                }
+                abi::SYS_CHMOD => {
+                    // SYS_CHMOD(path, path_len, mode) — владелец или root
+                    let Some(path) = user_path(tf.rdi, tf.rsi) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let st = match crate::fs::path::stat(path) {
+                        Ok(st) => st,
+                        Err(e) => {
+                            tf.rax = fs_errno(e);
+                            return;
+                        }
+                    };
+                    let uid = sched::current_uid();
+                    if uid != 0 && uid != st.uid {
+                        tf.rax = (-1i64) as u64; // -EPERM
+                        return;
+                    }
+                    tf.rax = match crate::fs::path::chmod(path, tf.rdx as u16) {
+                        Ok(()) => 0,
+                        Err(e) => fs_errno(e),
+                    };
                 }
                 abi::SYS_READ => {
                     // SYS_READ(fd, buf, len) через таблицу дескрипторов

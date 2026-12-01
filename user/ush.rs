@@ -30,7 +30,7 @@ fn help() {
     print("  run <file> [a]  start a program and wait for it\n");
     print("  ps              list processes\n");
     print("  kill <pid>      terminate a process\n");
-    print("  pid             this process id\n");
+    print("  id              uid and gid\n  su <uid>        change uid (root only)\n  chmod <m> <p>   change mode, octal\n  pid             this process id\n");
     print("  exit            leave the shell\n");
     print("paths: / is the root, /bin has programs, /dev has devices, /mnt is the disk\n");
 }
@@ -154,6 +154,54 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
             "pwd" => {
                 print(cwd_str);
                 print("\n");
+            }
+            "id" => {
+                print("uid=");
+                print_i64(getuid() as i64);
+                print(" gid=");
+                print_i64(getgid() as i64);
+                print("\n");
+            }
+            "su" => {
+                if rest.is_empty() {
+                    print("usage: su <uid>\n");
+                    continue;
+                }
+                match rest.parse::<u64>() {
+                    Ok(uid) => {
+                        let r = setuid(uid);
+                        if r < 0 {
+                            print_errno("su", r);
+                        } else {
+                            print("uid=");
+                            print_i64(uid as i64);
+                            print("\n");
+                        }
+                    }
+                    Err(_) => {
+                        print("su: bad uid\n");
+                    }
+                }
+            }
+            "chmod" => {
+                let mut it = rest.split_whitespace();
+                let (Some(mode), Some(target)) = (it.next(), it.next()) else {
+                    print("usage: chmod <octal> <path>\n");
+                    continue;
+                };
+                let Ok(mode) = u32::from_str_radix(mode, 8) else {
+                    print("chmod: bad mode\n");
+                    continue;
+                };
+                let mut pbuf = [0u8; PATH_BUF];
+                let Some(full) = join(cwd_str, target, &mut pbuf) else {
+                    print("chmod: bad path\n");
+                    continue;
+                };
+                let r = chmod(full, mode);
+                if r < 0 {
+                    print_errno(full, r);
+                }
             }
             "ps" => {
                 let mut buf = [0u8; LIST_BUF];

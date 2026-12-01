@@ -22,8 +22,8 @@ pub const BLOCK_SIZE: usize = 4096;
 const SECTOR_SIZE: usize = 512;
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR_SIZE) as u64;
 
-const MAGIC: [u8; 8] = *b"RUSTFS02";
-const VERSION: u32 = 2;
+const MAGIC: [u8; 8] = *b"RUSTFS03";
+const VERSION: u32 = 3;
 const INODE_COUNT: u32 = 64;
 const INODE_SIZE: usize = 128;
 const TABLE_BYTES: usize = INODE_COUNT as usize * INODE_SIZE;
@@ -57,6 +57,9 @@ const I_NAME: usize = 4;
 const I_SIZE: usize = 36;
 const I_BLOCKS: usize = 40;
 const I_BLOCK0: usize = 48;
+const I_MODE: usize = 44;
+const I_UID: usize = 46;
+const I_GID: usize = 112;
 
 // Запись каталога.
 const E_USED: usize = 0;
@@ -166,6 +169,16 @@ impl DiskFsState {
             *b = le_u32(inode, I_BLOCK0 + i * 4);
         }
         Ok((inode[I_KIND], le_u32(inode, I_SIZE) as usize, count as u32, blocks))
+    }
+
+    /// Права и владелец узла.
+    fn inode_owner(&self, idx: u32) -> (u16, u16, u16) {
+        let inode = self.inode(idx);
+        (
+            u16::from_le_bytes([inode[I_MODE], inode[I_MODE + 1]]),
+            u16::from_le_bytes([inode[I_UID], inode[I_UID + 1]]),
+            u16::from_le_bytes([inode[I_GID], inode[I_GID + 1]]),
+        )
     }
 
     fn read_block(&mut self, block: u64) -> Result<(), &'static str> {
@@ -455,6 +468,9 @@ pub fn format() -> Result<Info, &'static str> {
     let root = fs.inode_mut(ROOT_INODE);
     root[I_USED] = 1;
     root[I_KIND] = KIND_DIR;
+    put_u16(root, I_MODE, 0o755);
+    put_u16(root, I_UID, 0);
+    put_u16(root, I_GID, 0);
     put_u32(root, I_SIZE, BLOCK_SIZE as u32);
     put_u32(root, I_BLOCKS, 1);
     put_u32(root, I_BLOCK0, DATA_START as u32);
@@ -587,6 +603,9 @@ pub fn write_file(path: &str, data: &[u8], kind: FileKind) -> Result<(), &'stati
     inode.fill(0);
     inode[I_USED] = 1;
     inode[I_KIND] = kind_byte;
+    put_u16(inode, I_MODE, 0o644);
+    put_u16(inode, I_UID, crate::kernel::sched::current_uid());
+    put_u16(inode, I_GID, crate::kernel::sched::current_gid());
     put_u16(inode, I_NAMELEN, name.len() as u16);
     inode[I_NAME..I_NAME + name.len()].copy_from_slice(name.as_bytes());
     put_u32(inode, I_SIZE, data.len() as u32);
@@ -639,6 +658,9 @@ pub fn mkdir(path: &str) -> Result<(), &'static str> {
     inode.fill(0);
     inode[I_USED] = 1;
     inode[I_KIND] = KIND_DIR;
+    put_u16(inode, I_MODE, 0o755);
+    put_u16(inode, I_UID, crate::kernel::sched::current_uid());
+    put_u16(inode, I_GID, crate::kernel::sched::current_gid());
     put_u16(inode, I_NAMELEN, name.len() as u16);
     inode[I_NAME..I_NAME + name.len()].copy_from_slice(name.as_bytes());
     put_u32(inode, I_SIZE, BLOCK_SIZE as u32);
@@ -692,8 +714,8 @@ pub fn read_file(path: &str, out: &mut [u8]) -> Result<(usize, FileKind), &'stat
     Ok((size, file_kind))
 }
 
-/// Метаданные узла без чтения содержимого.
-pub fn stat(path: &str) -> Result<(Kind, usize), &'static str> {
+/// Метаданные узла: тип, размер, права, владелец.
+pub fn stat(path: &str) -> Result<(Kind, usize, u16, u16, u16), &'static str> {
     let Some(path) = normalize(path) else {
         return Err("invalid path");
     };
@@ -707,7 +729,8 @@ pub fn stat(path: &str) -> Result<(Kind, usize), &'static str> {
     fs.load_table()?;
     let idx = fs.resolve(path)?;
     let (kind, size, _, _) = fs.inode_meta(idx)?;
-    Ok((Kind::from_u8(kind), size))
+    let (mode, uid, gid) = fs.inode_owner(idx);
+    Ok((Kind::from_u8(kind), size, mode, uid, gid))
 }
 
 /// Читает диапазон файла, не меняя ничего на диске.
@@ -815,6 +838,29 @@ pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
     fs.store_table()?;
     virtio_blk::flush()?;
     Ok(data.len())
+}
+
+/// Меняет mode узла. Право менять проверяет вызывающий.
+pub fn chmod(path: &str, mode: u16) -> Result<(), &'static str> {
+    let Some(path) = normalize(path) else {
+        return Err("invalid path");
+    };
+    if !virtio_blk::is_ready() {
+        return Err("no block device");
+    }
+    let mut fs = FS.lock();
+    if !fs.mounted {
+        return Err("not mounted");
+    }
+    fs.load_table()?;
+    let idx = fs.resolve(path)?;
+    {
+        let inode = fs.inode_mut(idx);
+        put_u16(inode, I_MODE, mode & 0o7777);
+    }
+    fs.store_table()?;
+    virtio_blk::flush()?;
+    Ok(())
 }
 
 pub fn remove(path: &str) -> Result<(), &'static str> {

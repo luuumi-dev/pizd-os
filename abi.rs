@@ -72,6 +72,18 @@ pub const SEEK_SET: u64 = 0;
 pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
 
+// --- Права ---
+/// `getuid() -> uid`
+pub const SYS_GETUID: u64 = 21;
+/// `getgid() -> gid`
+pub const SYS_GETGID: u64 = 22;
+/// `setuid(uid)` — только root или смена на собственный uid
+pub const SYS_SETUID: u64 = 23;
+/// `setgid(gid)`
+pub const SYS_SETGID: u64 = 24;
+/// `chmod(path, path_len, mode)` — владелец или root
+pub const SYS_CHMOD: u64 = 25;
+
 // --- Диагностика и временные расширения (128..=255) ---
 /// `ps(buf, len) -> bytes`
 pub const SYS_PS: u64 = 128;
@@ -113,6 +125,11 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_MKDIR, name: "mkdir", argc: 2, implemented: true },
     SyscallSpec { num: SYS_UNLINK, name: "unlink", argc: 2, implemented: false },
     SyscallSpec { num: SYS_GETDENTS, name: "getdents", argc: 3, implemented: false },
+    SyscallSpec { num: SYS_GETUID, name: "getuid", argc: 0, implemented: true },
+    SyscallSpec { num: SYS_GETGID, name: "getgid", argc: 0, implemented: true },
+    SyscallSpec { num: SYS_SETUID, name: "setuid", argc: 1, implemented: true },
+    SyscallSpec { num: SYS_SETGID, name: "setgid", argc: 1, implemented: true },
+    SyscallSpec { num: SYS_CHMOD, name: "chmod", argc: 3, implemented: true },
     SyscallSpec { num: SYS_PS, name: "ps", argc: 2, implemented: true },
     SyscallSpec { num: SYS_LIST, name: "list", argc: 4, implemented: true },
     SyscallSpec { num: SYS_FREAD, name: "fread", argc: 4, implemented: true },

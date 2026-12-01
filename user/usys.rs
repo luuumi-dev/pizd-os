@@ -141,6 +141,22 @@ pub fn fstat(fd: u64, buf: &mut [u8]) -> i64 {
     syscall3(SYS_FSTAT, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+pub fn getuid() -> u64 {
+    syscall3(SYS_GETUID, 0, 0, 0) as u64
+}
+
+pub fn getgid() -> u64 {
+    syscall3(SYS_GETGID, 0, 0, 0) as u64
+}
+
+pub fn setuid(uid: u64) -> i64 {
+    syscall3(SYS_SETUID, uid, 0, 0)
+}
+
+pub fn chmod(path: &str, mode: u32) -> i64 {
+    syscall3(SYS_CHMOD, path.as_ptr() as u64, path.len() as u64, mode as u64)
+}
+
 pub fn getpid() -> u64 {
     syscall3(SYS_GETPID, 0, 0, 0) as u64
 }
@@ -178,6 +194,9 @@ pub fn print_errno(context: &str, code: i64) {
     print(context);
     print(": ");
     match -code {
+        1 => {
+            print("operation not permitted");
+        }
         2 => {
             print("not found");
         }

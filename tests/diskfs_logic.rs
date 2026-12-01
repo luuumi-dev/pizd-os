@@ -2,6 +2,15 @@
 // Хостовые тесты логики RUSTFS: путь, разбор inode, контрольная сумма суперблока.
 // Блочное устройство заменено заглушкой, поэтому здесь проверяется только чистая логика.
 mod kernel {
+    pub mod sched {
+        // Файловая система берёт владельца нового узла у текущего процесса.
+        pub fn current_uid() -> u16 {
+            0
+        }
+        pub fn current_gid() -> u16 {
+            0
+        }
+    }
     pub mod sync {
         pub struct IrqSpinLock<T>(std::sync::Mutex<T>);
         impl<T> IrqSpinLock<T> {

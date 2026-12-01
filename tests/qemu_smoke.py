@@ -269,6 +269,11 @@ def filesystem_test():
             out = vm.write_file('/mnt/big.txt', lines)
             assert b'saved /mnt/big.txt' in out, out
 
+            # Файл только для владельца: проверяем разграничение доступа.
+            out = vm.write_file('/mnt/secret.txt', ['top secret'])
+            assert b'saved /mnt/secret.txt' in out, out
+            assert b'mode 600' in vm.command('chmod 600 /mnt/secret.txt')
+
             vm.process.stdin.write(b'run ush.elf\n')
             vm.process.stdin.flush()
             vm.until(USH_PROMPT)
@@ -300,6 +305,20 @@ def filesystem_test():
             out = vm.command('cat /mnt/big.txt')
             assert b'line-01' in out and b'line-15' in out, out
             assert out.count(b'line-') == 15, out
+
+            # Права: root читает всё, non-root — только разрешённое.
+            out = vm.command('id')
+            assert b'uid=0' in out, out
+            out = vm.command('cat /mnt/secret.txt')
+            assert b'top secret' in out, out
+            out = vm.command('su 1000')
+            assert b'uid=1000' in out, out
+            out = vm.command('cat /mnt/secret.txt')
+            assert b'permission denied' in out, out
+            out = vm.command('cat /mnt/big.txt')
+            assert b'line-01' in out, out
+            out = vm.command('su 0')
+            assert b'operation not permitted' in out, out
             out = vm.command('ps')
             assert b'PID' in out and b'STATE' in out, out
             out = vm.command('nosuchcmd')

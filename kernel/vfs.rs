@@ -14,6 +14,7 @@
 use crate::fs::mount::{self, MAX_PATH};
 use crate::fs::path::{self, Kind};
 use crate::fs::ramfs::FileKind;
+use crate::perm::{self, Access};
 use crate::kernel::sync::IrqSpinLock;
 
 pub const MAX_FD: usize = 16;
@@ -23,8 +24,8 @@ const MAX_OFD: usize = 32;
 pub use crate::abi::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 pub use crate::abi::{SEEK_CUR, SEEK_END, SEEK_SET};
 
-/// Размер структуры, которую отдаёт fstat: kind u32, size u64, offset u64.
-pub const STAT_SIZE: usize = 24;
+/// Размер структуры fstat: kind, mode, uid, gid (u32) + size, offset (u64).
+pub const STAT_SIZE: usize = 32;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Target {
@@ -43,6 +44,9 @@ struct OpenFile {
     offset: u64,
     flags: u32,
     size: usize,
+    mode: u16,
+    owner: u16,
+    group: u16,
 }
 
 impl OpenFile {
@@ -56,6 +60,9 @@ impl OpenFile {
             offset: 0,
             flags: 0,
             size: 0,
+            mode: 0,
+            owner: 0,
+            group: 0,
         }
     }
 
@@ -74,6 +81,9 @@ struct Snapshot {
     offset: u64,
     flags: u32,
     size: usize,
+    mode: u16,
+    owner: u16,
+    group: u16,
 }
 
 impl Snapshot {
@@ -128,6 +138,9 @@ impl Tables {
             offset: ofd.offset,
             flags: ofd.flags,
             size: ofd.size,
+            mode: ofd.mode,
+            owner: ofd.owner,
+            group: ofd.group,
         })
     }
 
@@ -160,6 +173,9 @@ pub fn init_task(slot: usize) {
         offset: 0,
         flags: O_RDWR,
         size: 0,
+        mode: 0o666,
+        owner: 0,
+        group: 0,
     };
     let mut console = console;
     let text = b"/dev/console";
@@ -206,14 +222,15 @@ pub fn open(slot: usize, raw_path: &str, flags: u32) -> Result<u32, &'static str
         Err("not found") => None,
         Err(e) => return Err(e),
     };
-    let (kind, size) = match stat {
-        Some((kind, size)) => (kind, size),
+    let (kind, size, mode, owner, group) = match stat {
+        Some(st) => (st.kind, st.size, st.mode, st.uid, st.gid),
         None => {
             if flags & O_CREAT == 0 {
                 return Err("not found");
             }
             path::write(full, &[], FileKind::Text)?;
-            path::stat(full)?
+            let st = path::stat(full)?;
+            (st.kind, st.size, st.mode, st.uid, st.gid)
         }
     };
     if kind == Kind::Dir {
@@ -221,6 +238,18 @@ pub fn open(slot: usize, raw_path: &str, flags: u32) -> Result<u32, &'static str
     }
     if flags & O_TRUNC != 0 && kind == Kind::File {
         path::write(full, &[], FileKind::Text)?;
+    }
+
+    // Проверка доступа по запрошенному режиму.
+    let wants_write = flags & (O_WRONLY | O_RDWR) != 0;
+    let wants_read = flags & (O_WRONLY | O_RDWR) != O_WRONLY;
+    if kind != Kind::Dir {
+        if wants_read {
+            path::check(full, Access::Read)?;
+        }
+        if wants_write {
+            path::check(full, Access::Write)?;
+        }
     }
 
     let target = match full {
@@ -243,6 +272,9 @@ pub fn open(slot: usize, raw_path: &str, flags: u32) -> Result<u32, &'static str
         offset: if flags & O_APPEND != 0 { size as u64 } else { 0 },
         flags,
         size,
+        mode,
+        owner,
+        group,
     };
     file.path[..len].copy_from_slice(&norm[..len]);
 
@@ -278,6 +310,18 @@ pub fn read(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str>
         let t = VFS.lock();
         t.snapshot(slot, fd).ok_or("bad file descriptor")?
     };
+    if snap.target == Target::File
+        && !perm::allowed(
+            snap.mode,
+            snap.owner,
+            snap.group,
+            crate::kernel::sched::current_uid(),
+            crate::kernel::sched::current_gid(),
+            Access::Read,
+        )
+    {
+        return Err("permission denied");
+    }
     match snap.target {
         Target::Null => Ok(0),
         Target::Console => {
@@ -313,6 +357,18 @@ pub fn write(slot: usize, fd: u32, data: &[u8]) -> Result<usize, &'static str> {
         let t = VFS.lock();
         t.snapshot(slot, fd).ok_or("bad file descriptor")?
     };
+    if snap.target == Target::File
+        && !perm::allowed(
+            snap.mode,
+            snap.owner,
+            snap.group,
+            crate::kernel::sched::current_uid(),
+            crate::kernel::sched::current_gid(),
+            Access::Write,
+        )
+    {
+        return Err("permission denied");
+    }
     match snap.target {
         Target::Null => Ok(data.len()),
         Target::Console => {
@@ -375,8 +431,10 @@ pub fn fstat(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str
         Target::File => 0,
     };
     out[..4].copy_from_slice(&kind.to_le_bytes());
-    out[4..12].copy_from_slice(&(snap.size as u64).to_le_bytes());
-    out[12..20].copy_from_slice(&snap.offset.to_le_bytes());
-    out[20..24].copy_from_slice(&0u32.to_le_bytes());
+    out[4..8].copy_from_slice(&(snap.mode as u32).to_le_bytes());
+    out[8..12].copy_from_slice(&(snap.owner as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(snap.group as u32).to_le_bytes());
+    out[16..24].copy_from_slice(&(snap.size as u64).to_le_bytes());
+    out[24..32].copy_from_slice(&snap.offset.to_le_bytes());
     Ok(STAT_SIZE)
 }

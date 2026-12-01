@@ -28,6 +28,9 @@ pub struct TaskStruct {
     pub ticks: u64,
     /// Код завершения, читается wait_for() до освобождения слота.
     pub exit_code: i64,
+    /// Учётные данные: 0 — root. Аутентификации нет, только разграничение.
+    pub uid: u16,
+    pub gid: u16,
 }
 
 unsafe impl Send for TaskStruct {}
@@ -45,6 +48,8 @@ impl TaskStruct {
             kstack_top: 0,
             ticks: 0,
             exit_code: 0,
+            uid: 0,
+            gid: 0,
         }
     }
 }
@@ -181,6 +186,8 @@ pub fn init() {
         kstack_top: 0,
         ticks: 0,
         exit_code: 0,
+        uid: 0,
+        gid: 0,
     };
     s.current = 0;
     s.enabled = true;
@@ -282,6 +289,8 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
                 kstack_top,
                 ticks: 0,
                 exit_code: 0,
+                uid: 0,
+                gid: 0,
             };
             Some(pid)
         } else {
@@ -356,6 +365,8 @@ pub fn spawn_user(
                 kstack_top,
                 ticks: 0,
                 exit_code: 0,
+                uid: 0,
+                gid: 0,
             };
             Some(pid)
         } else {
@@ -374,6 +385,29 @@ pub fn spawn_user(
         crate::kernel::vfs::init_task(slot);
     }
     pid_opt
+}
+
+pub fn current_uid() -> u16 {
+    let s = SCHED.lock();
+    s.tasks[s.current].uid
+}
+
+pub fn current_gid() -> u16 {
+    let s = SCHED.lock();
+    s.tasks[s.current].gid
+}
+
+/// Меняет учётные данные текущего процесса. Право менять uid проверяет вызывающий.
+pub fn set_current_uid(uid: u16) {
+    let mut s = SCHED.lock();
+    let cur = s.current;
+    s.tasks[cur].uid = uid;
+}
+
+pub fn set_current_gid(gid: u16) {
+    let mut s = SCHED.lock();
+    let cur = s.current;
+    s.tasks[cur].gid = gid;
 }
 
 pub fn current_slot() -> usize {

@@ -31,6 +31,8 @@ test: | $(BUILD)
 	./$(BUILD)/mount_tests
 	rustc --edition 2021 --test tests/root_logic.rs -o $(BUILD)/root_tests
 	./$(BUILD)/root_tests
+	rustc --edition 2021 --test tests/perm_logic.rs -o $(BUILD)/perm_tests
+	./$(BUILD)/perm_tests
 
 $(BUILD):
 	mkdir -p $(BUILD)

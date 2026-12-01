@@ -255,6 +255,22 @@ fn cmd_ls(arg: &str) {
     }
 }
 
+fn cmd_chmod(args: &str) {
+    let mut it = args.split_whitespace();
+    let (Some(mode), Some(path)) = (it.next(), it.next()) else {
+        crate::printk!("usage: chmod <octal> <path>\n");
+        return;
+    };
+    let Ok(mode) = u16::from_str_radix(mode, 8) else {
+        crate::printk!("chmod: bad mode\n");
+        return;
+    };
+    match crate::fs::path::chmod(path, mode) {
+        Ok(()) => crate::printk!("{}: mode {:03o}\n", path, mode),
+        Err(e) => print_fs_error("chmod", path, e),
+    }
+}
+
 fn cmd_mkdir(arg: &str) {
     if arg.is_empty() {
         crate::printk!("usage: mkdir /mnt/<dir>\n");
@@ -411,7 +427,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -421,6 +437,8 @@ fn exec_cmd(line: &str) {
         cmd_block(args, true);
     } else if let Some(name) = cmd.strip_prefix("run ") {
         cmd_run(name.trim());
+    } else if let Some(args) = cmd.strip_prefix("chmod ") {
+        cmd_chmod(args.trim());
     } else if let Some(path) = cmd.strip_prefix("mkdir ") {
         cmd_mkdir(path.trim());
     } else if cmd == "mkfs" {

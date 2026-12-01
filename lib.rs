@@ -7,6 +7,10 @@ pub mod abi {
     include!("abi.rs");
 }
 
+pub mod perm {
+    include!("perm.rs");
+}
+
 pub mod sysconf {
     include!("build/sysconf_gen.rs");
 }
