@@ -43,7 +43,7 @@ $(BUILD)/boot.o: arch/x86_64/boot.asm | $(BUILD)
 $(BUILD)/isr.o: arch/x86_64/isr.asm | $(BUILD)
 	nasm -f elf64 $< -o $@
 
-USER_PROGS := hello ucat uedit ush spin
+USER_PROGS := hello ucat uedit ush spin uexec
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .elf,$(USER_PROGS)))
 
 $(BUILD)/lib%.a: user/%.rs user/usys.rs Makefile | $(BUILD)

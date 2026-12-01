@@ -14,7 +14,9 @@ pub const MAX_ARGV: usize = 8;
 
 /// Загружает ELF из файловой системы и создаёт процесс Ring 3.
 /// `argv[0]` — путь к файлу; остальные элементы становятся аргументами программы.
-pub fn spawn_program(argv: &[&str]) -> Result<u32, &'static str> {
+/// Загружает программу в новое адресное пространство, не создавая процесс.
+/// Используется и spawn, и execve (замена образа текущего процесса).
+pub fn load_program(argv: &[&str]) -> Result<elf::LoadedElf, &'static str> {
     let Some(name) = argv.first() else {
         return Err("empty argv");
     };
@@ -40,7 +42,14 @@ pub fn spawn_program(argv: &[&str]) -> Result<u32, &'static str> {
     };
     kmalloc::kfree(buf);
 
-    let img = loaded.map_err(|_| "ELF load failed")?;
+    loaded.map_err(|_| "ELF load failed")
+}
+
+pub fn spawn_program(argv: &[&str]) -> Result<u32, &'static str> {
+    let Some(name) = argv.first() else {
+        return Err("empty argv");
+    };
+    let img = load_program(argv)?;
     let base = name.rsplit('/').next().unwrap_or(name);
     let label = base.strip_suffix(".elf").unwrap_or(base);
     match sched::spawn_user(

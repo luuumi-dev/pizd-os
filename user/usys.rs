@@ -80,6 +80,16 @@ pub unsafe fn arg(argc: u64, argv: *const *const u8, i: u64, out: &mut [u8]) -> 
     Some(bytes.len())
 }
 
+pub fn execve(path: &str, args: &str) -> i64 {
+    syscall4(
+        SYS_EXECVE,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        args.as_ptr() as u64,
+        args.len() as u64,
+    )
+}
+
 pub fn spawn(path: &str, args: &str) -> i64 {
     syscall4(
         SYS_SPAWN,

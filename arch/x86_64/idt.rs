@@ -246,6 +246,51 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 abi::SYS_GETPID => {
                     tf.rax = sched::current_pid() as u64;
                 }
+                abi::SYS_EXECVE => {
+                    // SYS_EXECVE(path, path_len, args, args_len) — заменяет образ
+                    let Some(path) = user_path(tf.rdi, tf.rsi) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let args = match user_buf(tf.rdx, tf.r10, false) {
+                        Some(bytes) => core::str::from_utf8(bytes).unwrap_or(""),
+                        None => "",
+                    };
+                    let mut argv: [&str; crate::kernel::exec::MAX_ARGV] =
+                        [""; crate::kernel::exec::MAX_ARGV];
+                    let argc = crate::kernel::exec::build_argv(path, args, &mut argv);
+
+                    match crate::kernel::exec::load_program(&argv[..argc]) {
+                        Ok(img) => {
+                            let old_cr3 = unsafe { crate::arch::x86_64::io::read_cr3() }
+                                & 0x000F_FFFF_FFFF_F000;
+                            unsafe { crate::arch::x86_64::io::write_cr3(img.pml4_phys); }
+                            crate::mm::vmm::destroy_user_pml4(old_cr3);
+                            sched::set_current_cr3(img.pml4_phys);
+
+                            // Возврат в user mode по новой точке входа.
+                            tf.rip = img.entry_rip;
+                            tf.rsp = img.user_rsp;
+                            tf.rflags = 0x202;
+                            tf.rdi = img.argc;
+                            tf.rsi = img.argv;
+                            tf.rax = 0;
+                            tf.rbx = 0;
+                            tf.rcx = 0;
+                            tf.rdx = 0;
+                            tf.rbp = 0;
+                            tf.r8 = 0;
+                            tf.r9 = 0;
+                            tf.r10 = 0;
+                            tf.r11 = 0;
+                            tf.r12 = 0;
+                            tf.r13 = 0;
+                            tf.r14 = 0;
+                            tf.r15 = 0;
+                        }
+                        Err(e) => tf.rax = fs_errno(e),
+                    }
+                }
                 abi::SYS_GETUID => {
                     tf.rax = sched::current_uid() as u64;
                 }

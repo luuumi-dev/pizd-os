@@ -398,6 +398,13 @@ pub fn current_gid() -> u16 {
 }
 
 /// Меняет учётные данные текущего процесса. Право менять uid проверяет вызывающий.
+/// Обновляет CR3 текущей задачи после execve.
+pub fn set_current_cr3(cr3: u64) {
+    let mut s = SCHED.lock();
+    let cur = s.current;
+    s.tasks[cur].cr3 = cr3;
+}
+
 pub fn set_current_uid(uid: u16) {
     let mut s = SCHED.lock();
     let cur = s.current;

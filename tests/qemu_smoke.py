@@ -219,6 +219,12 @@ def filesystem_test():
             assert b'hello from disk' in vm.command('cat /mnt/note')
             out = vm.command('run /mnt/hello.elf')
             assert b'hello from Rust Ring 3!' in out, out
+            # execve заменяет образ текущего процесса: строка печатается один раз,
+            # дальше работает уже другая программа.
+            out = vm.command('run uexec.elf')
+            assert b'uexec: before exec' in out, out
+            assert b'hello from Rust Ring 3!' in out, out
+            assert out.count(b'before exec') == 1, out
             vm.send('run ucat.elf\n')
             vm.until(b'file: ')
             vm.send('/mnt/u.txt\n')
@@ -300,6 +306,12 @@ def filesystem_test():
             assert b'hello from Rust Ring 3!' in out and b'[exit 0]' in out, out
             out = vm.command('run /mnt/hello.elf')
             assert b'hello from Rust Ring 3!' in out, out
+            # execve заменяет образ текущего процесса: строка печатается один раз,
+            # дальше работает уже другая программа.
+            out = vm.command('run uexec.elf')
+            assert b'uexec: before exec' in out, out
+            assert b'hello from Rust Ring 3!' in out, out
+            assert out.count(b'before exec') == 1, out
             # Sequential reads through a descriptor: the file is larger than the
             # 512-byte buffer, so cat must continue from the updated offset.
             out = vm.command('cat /mnt/big.txt')
