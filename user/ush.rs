@@ -19,7 +19,7 @@ fn help() {
     print("  mkdir <path>    create a directory on /mnt\n  cat <file>      print a file\n");
     print("  edit <file>     append lines, '.' saves\n");
     print("  run <file> [a]  start a program and wait for it\n");
-    print("  pid             this process id\n");
+    print("  ps              list processes\n  kill <pid>      terminate a process\n  pid             this process id\n");
     print("  exit            leave the shell\n");
     print("paths: /mnt/<name> lives on the disk, other names in RamFS\n");
 }
@@ -80,8 +80,9 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
         print("ush$ ");
         let n = read_line(&mut line);
         if n < 0 {
+            // Ctrl+C отменяет текущую строку, но не завершает оболочку.
             print("\n");
-            exit(0);
+            continue;
         }
         let cmd = match core::str::from_utf8(&line[..n as usize]) {
             Ok(s) => s.trim(),
@@ -134,6 +135,36 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                     print("\n");
                 }
             }
+            "ps" => {
+                let mut buf = [0u8; 512];
+                let r = ps(&mut buf);
+                if r < 0 {
+                    print_errno("ps", r);
+                } else {
+                    write(1, &buf[..r as usize]);
+                }
+            }
+            "kill" => {
+                if rest.is_empty() {
+                    print("usage: kill <pid>\n");
+                    continue;
+                }
+                match rest.parse::<u64>() {
+                    Ok(pid) => {
+                        let r = kill(pid);
+                        if r < 0 {
+                            print_errno("kill", r);
+                        } else {
+                            print("killed ");
+                            print_i64(pid as i64);
+                            print("\n");
+                        }
+                    }
+                    Err(_) => {
+                        print("kill: bad pid\n");
+                    }
+                }
+            }
             "cat" => {
                 if rest.is_empty() {
                     print("usage: cat <file>\n");
@@ -167,9 +198,13 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                     continue;
                 }
                 let code = waitpid(pid as u64);
-                print("[exit ");
-                print_i64(code);
-                print("]\n");
+                if code == -4 {
+                    print("^C\n");
+                } else {
+                    print("[exit ");
+                    print_i64(code);
+                    print("]\n");
+                }
             }
             _ => {
                 print("ush: ");

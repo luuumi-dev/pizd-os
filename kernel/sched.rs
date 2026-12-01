@@ -1,4 +1,5 @@
 use crate::arch::x86_64::{gdt, io, io::sti};
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::kernel::sync::{without_interrupts, IrqSpinLock};
 use crate::mm::{kmalloc::{kfree, kmalloc}, vmm};
 
@@ -50,6 +51,41 @@ struct SchedState {
     current: usize,
     next_pid: u32,
     enabled: bool,
+    /// Стек ожидаемых pid: кто кого ждёт. Вершина — программа на переднем плане.
+    fg: [u32; MAX_TASKS],
+    fg_depth: usize,
+}
+
+impl SchedState {
+    fn fg_push(&mut self, pid: u32) -> usize {
+        let depth = self.fg_depth;
+        if depth < MAX_TASKS {
+            self.fg[depth] = pid;
+            self.fg_depth = depth + 1;
+        }
+        depth
+    }
+
+    fn fg_pop(&mut self, depth: usize) {
+        self.fg_depth = depth;
+    }
+
+    /// Ближайшая живая ожидаемая программа — цель Ctrl+C.
+    fn fg_top(&self) -> Option<u32> {
+        let mut depth = self.fg_depth;
+        while depth > 0 {
+            depth -= 1;
+            let pid = self.fg[depth];
+            if self
+                .tasks
+                .iter()
+                .any(|t| t.pid == pid && matches!(t.state, TaskState::Running | TaskState::Ready))
+            {
+                return Some(pid);
+            }
+        }
+        None
+    }
 }
 
 impl SchedState {
@@ -59,11 +95,23 @@ impl SchedState {
             current: 0,
             next_pid: 1,
             enabled: false,
+            fg: [0; MAX_TASKS],
+            fg_depth: 0,
         }
     }
 }
 
 static SCHED: IrqSpinLock<SchedState> = IrqSpinLock::new(SchedState::new());
+
+/// Поколение запросов Ctrl+C. Счётчик, а не флаг: запрос адресован программе
+/// на переднем плане, и его должен увидеть ровно один ожидающий — тот, чья
+/// программа сейчас foreground. Иначе init, ждущий ush, перехватывал бы
+/// прерывание, предназначенное дочерней программе оболочки.
+static INTERRUPT_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn request_interrupt() {
+    INTERRUPT_GEN.fetch_add(1, Ordering::SeqCst);
+}
 
 extern "C" {
     fn switch_to(old_rsp: *mut u64, new_rsp: u64);
@@ -322,16 +370,16 @@ pub fn kill(pid: u32) -> bool {
         }
         if s.tasks[i].state == TaskState::Running || s.tasks[i].state == TaskState::Ready {
             s.tasks[i].state = TaskState::Dead;
+            s.tasks[i].exit_code = -4; // -EINTR
             return true;
         }
     }
     false
 }
 
-/// Блокируется до завершения задачи и возвращает её код выхода.
-/// Сохраняет состояние IF вызывающего: работает и из обработчика прерываний,
-/// и из обычной задачи.
-pub fn wait_for(pid: u32) -> Option<i64> {
+/// Ожидание без регистрации на переднем плане: используется PID 1, который
+/// запускает оболочку. Иначе Ctrl+C в приглашении убивал бы саму оболочку.
+pub fn wait_for_quiet(pid: u32) -> Option<i64> {
     let irq_was_on = crate::kernel::sync::irqs_enabled();
     let code = loop {
         let state = {
@@ -354,6 +402,68 @@ pub fn wait_for(pid: u32) -> Option<i64> {
             }
         }
     };
+    if irq_was_on {
+        unsafe { io::sti(); }
+    }
+    Some(code)
+}
+
+/// Блокируется до завершения задачи и возвращает её код выхода.
+/// Сохраняет состояние IF вызывающего: работает и из обработчика прерываний,
+/// и из обычной задачи.
+pub fn wait_for(pid: u32) -> Option<i64> {
+    let irq_was_on = crate::kernel::sync::irqs_enabled();
+    let (depth, mut gen) = {
+        let mut s = SCHED.lock();
+        (s.fg_push(pid), INTERRUPT_GEN.load(Ordering::SeqCst))
+    };
+
+    let code = loop {
+        let now = INTERRUPT_GEN.load(Ordering::SeqCst);
+        if now != gen {
+            gen = now;
+            let target = {
+                let s = SCHED.lock();
+                s.fg_top()
+            };
+            if target == Some(pid) {
+                kill(pid);
+                crate::printk!("[int] PID {} interrupted (Ctrl+C)\n", pid);
+            }
+        }
+
+        let state = {
+            let s = SCHED.lock();
+            s.tasks
+                .iter()
+                .find(|t| t.pid == pid && t.state != TaskState::Unused)
+                .map(|t| (t.state, t.exit_code))
+        };
+        match state {
+            None => {
+                let mut s = SCHED.lock();
+                s.fg_pop(depth);
+                if irq_was_on {
+                    unsafe { io::sti(); }
+                }
+                return None;
+            }
+            Some((TaskState::Dead, code)) => break code,
+            Some(_) => {}
+        }
+        unsafe {
+            io::sti();
+            io::hlt();
+            if !irq_was_on {
+                io::cli();
+            }
+        }
+    };
+
+    {
+        let mut s = SCHED.lock();
+        s.fg_pop(depth);
+    }
     if irq_was_on {
         unsafe { io::sti(); }
     }
@@ -434,6 +544,21 @@ pub fn schedule() {
 }
 
 pub fn on_timer_tick() {
+    // Забираем байты из UART в буфер: иначе Ctrl+C останется в FIFO и не
+    // подействует, пока программа не начнёт читать консоль.
+    while let Some(b) = crate::drivers::serial::read_raw() {
+        let foreground = {
+            let s = SCHED.lock();
+            s.fg_top().is_some()
+        };
+        if b == 0x03 && foreground {
+            request_interrupt();
+        } else {
+            // Нет программы на переднем плане — Ctrl+C отменяет строку ввода.
+            crate::drivers::serial::push_pending(b);
+        }
+    }
+
     let should_sched = {
         let mut s = SCHED.lock();
         if !s.enabled {
@@ -447,6 +572,46 @@ pub fn on_timer_tick() {
     if should_sched {
         schedule();
     }
+}
+
+/// Форматирует таблицу задач в буфер. Возвращает длину текста.
+pub fn ps_lines(out: &mut [u8]) -> usize {
+    use core::fmt::Write;
+
+    struct W<'a> {
+        buf: &'a mut [u8],
+        len: usize,
+    }
+
+    impl Write for W<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let space = self.buf.len().saturating_sub(self.len);
+            let n = s.len().min(space);
+            self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    let snapshot = {
+        let s = SCHED.lock();
+        s.tasks
+    };
+    let mut w = W { buf: out, len: 0 };
+    let _ = writeln!(w, "  PID  STATE    TICKS  CMD");
+    for t in snapshot.iter() {
+        if t.state == TaskState::Unused {
+            continue;
+        }
+        let st = match t.state {
+            TaskState::Running => "R",
+            TaskState::Ready => "S",
+            TaskState::Dead => "Z",
+            TaskState::Unused => "?",
+        };
+        let _ = writeln!(w, "  {:>3}  {:<6}  {:>5}  [{}]", t.pid, st, t.ticks, t.name);
+    }
+    w.len
 }
 
 pub fn ps_dump() {

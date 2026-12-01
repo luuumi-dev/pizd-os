@@ -1,4 +1,5 @@
 use crate::arch::x86_64::io::{inb, outb};
+use crate::kernel::sync::IrqSpinLock;
 
 const COM1: u16 = 0x3F8;
 
@@ -22,7 +23,24 @@ pub fn write_byte(b: u8) {
     }
 }
 
-pub fn try_read_byte() -> Option<u8> {
+const PENDING_CAP: usize = 128;
+
+struct Pending {
+    buf: [u8; PENDING_CAP],
+    len: usize,
+}
+
+impl Pending {
+    const fn new() -> Self {
+        Self { buf: [0; PENDING_CAP], len: 0 }
+    }
+}
+
+static PENDING: IrqSpinLock<Pending> = IrqSpinLock::new(Pending::new());
+
+/// Возвращает байт из UART без буферизации. Нужен таймеру, который забирает
+/// ввод из FIFO, чтобы Ctrl+C работал даже когда программа не читает консоль.
+pub fn read_raw() -> Option<u8> {
     unsafe {
         if (inb(COM1 + 5) & 0x01) != 0 {
             Some(inb(COM1))
@@ -30,4 +48,34 @@ pub fn try_read_byte() -> Option<u8> {
             None
         }
     }
+}
+
+/// Откладывает байт, уже вынутый из UART.
+pub fn push_pending(b: u8) {
+    let mut p = PENDING.lock();
+    if p.len < PENDING_CAP {
+        let i = p.len;
+        p.buf[i] = b;
+        p.len += 1;
+    }
+}
+
+fn pop_pending() -> Option<u8> {
+    let mut p = PENDING.lock();
+    if p.len == 0 {
+        return None;
+    }
+    let b = p.buf[0];
+    for i in 1..p.len {
+        p.buf[i - 1] = p.buf[i];
+    }
+    p.len -= 1;
+    Some(b)
+}
+
+pub fn try_read_byte() -> Option<u8> {
+    if let Some(b) = pop_pending() {
+        return Some(b);
+    }
+    read_raw()
 }

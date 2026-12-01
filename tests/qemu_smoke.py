@@ -279,15 +279,32 @@ def filesystem_test():
             assert b'hello from Rust Ring 3!' in out and b'[exit 0]' in out, out
             out = vm.command('run /mnt/hello.elf')
             assert b'hello from Rust Ring 3!' in out, out
+            out = vm.command('ps')
+            assert b'PID' in out and b'STATE' in out, out
             out = vm.command('nosuchcmd')
             assert b'unknown command' in out, out
+            # Ctrl+C at the prompt cancels the line but must not kill the shell.
+            vm.send('abc')
+            vm.send('\x03')
+            vm.until(USH_PROMPT)
+            out = vm.command('pid')
+            assert b'pid ' in out, out
+            # Ctrl+C must interrupt a foreground program that never yields.
+            vm.process.stdin.write(b'run spin.elf\n')
+            vm.process.stdin.flush()
+            vm.until(b'busy loop')
+            vm.send('\x03')
+            out = vm.until(USH_PROMPT)
+            assert b'interrupted (Ctrl+C)' in out and b'^C' in out, out
+            out = vm.command('ps')
+            assert b'spin' not in out, out
             vm.process.stdin.write(b'exit\n')
             vm.process.stdin.flush()
             out = vm.until(KERNEL_PROMPT)
             assert b'bye' in out, out
         finally:
             vm.close()
-        print('PASS: ush ring 3 shell boots as init, spawns+waits children, exit returns to the kernel shell')
+        print('PASS: ush boots as init, spawns+waits children, ps, Ctrl+C kills a spinning child, exit returns to the kernel shell')
 
 
 if __name__ == '__main__':

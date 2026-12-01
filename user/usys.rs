@@ -17,6 +17,8 @@ pub const SYS_SPAWN: u64 = 64;
 pub const SYS_WAITPID: u64 = 65;
 pub const SYS_LIST: u64 = 66;
 pub const SYS_MKDIR: u64 = 67;
+pub const SYS_PS: u64 = 68;
+pub const SYS_KILL: u64 = 69;
 
 pub fn syscall4(num: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     let ret: i64;
@@ -111,6 +113,14 @@ pub fn list(path: &str, buf: &mut [u8]) -> i64 {
         buf.as_mut_ptr() as u64,
         buf.len() as u64,
     )
+}
+
+pub fn ps(buf: &mut [u8]) -> i64 {
+    syscall3(SYS_PS, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+
+pub fn kill(pid: u64) -> i64 {
+    syscall3(SYS_KILL, pid, 0, 0)
 }
 
 pub fn mkdir(path: &str) -> i64 {

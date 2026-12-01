@@ -249,6 +249,22 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
+                68 => {
+                    // SYS_PS(buf, len) -> текст таблицы задач
+                    let Some(out) = user_buf(tf.rdi, tf.rsi, true) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    tf.rax = sched::ps_lines(out) as u64;
+                }
+                69 => {
+                    // SYS_KILL(pid)
+                    tf.rax = if sched::kill(tf.rdi as u32) {
+                        0
+                    } else {
+                        (-3i64) as u64 // -ESRCH
+                    };
+                }
                 60 => {
                     // SYS_EXIT(code)
                     let pid = sched::current_pid();

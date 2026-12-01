@@ -165,7 +165,7 @@ fn cmd_run(args: &str) {
     let argc = crate::kernel::exec::build_argv(name, rest, &mut argv);
     match crate::kernel::exec::spawn_program(&argv[..argc]) {
         Ok(pid) => {
-            let code = sched::wait_for(pid).unwrap_or(-1);
+            let code = sched::wait_for_quiet(pid).unwrap_or(-1);
             sched::reap_dead();
             if code != 0 {
                 crate::printk!("run: {} exited with code {}\n", name, code);
@@ -517,7 +517,7 @@ pub fn run_init() -> ! {
     crate::pr_info!("init[1]: starting ush (Ring 3); 'exit' drops to the kernel shell");
     match crate::kernel::exec::spawn_program(&["ush.elf"]) {
         Ok(pid) => {
-            let code = sched::wait_for(pid).unwrap_or(-1);
+            let code = sched::wait_for_quiet(pid).unwrap_or(-1);
             sched::reap_dead();
             crate::printk!("init: ush exited (code={}), switching to the kernel shell\n", code);
         }

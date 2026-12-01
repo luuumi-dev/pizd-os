@@ -121,6 +121,10 @@ pub fn handle_irq() {
             ch = ch - b'a' + 1;
         }
         if ch != 0 {
+            if ch == 0x03 {
+                // Ctrl+C: просим ядро прервать программу на переднем плане.
+                crate::kernel::sched::request_interrupt();
+            }
             kbd.push(ch);
         }
     }
