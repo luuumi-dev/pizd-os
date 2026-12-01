@@ -12,6 +12,8 @@ pub enum TaskState {
     Unused,
     Running,
     Ready,
+    /// Завершилась, код выхода ждёт родителя; слот не переиспользуется.
+    Zombie,
     Dead,
 }
 
@@ -31,6 +33,8 @@ pub struct TaskStruct {
     /// Учётные данные: 0 — root. Аутентификации нет, только разграничение.
     pub uid: u16,
     pub gid: u16,
+    /// PID родителя: 0 — процесс создан ядром.
+    pub parent: u32,
 }
 
 unsafe impl Send for TaskStruct {}
@@ -50,6 +54,7 @@ impl TaskStruct {
             exit_code: 0,
             uid: 0,
             gid: 0,
+            parent: 0,
         }
     }
 }
@@ -188,6 +193,7 @@ pub fn init() {
         exit_code: 0,
         uid: 0,
         gid: 0,
+        parent: 0,
     };
     s.current = 0;
     s.enabled = true;
@@ -216,9 +222,14 @@ pub fn reap_dead() {
             let mut s = SCHED.lock();
             let mut found = None;
             for i in 1..MAX_TASKS {
-                if s.tasks[i].state == TaskState::Dead {
-                    let old_stack = s.tasks[i].kstack_base;
-                    let old_cr3 = s.tasks[i].cr3;
+                let task = s.tasks[i];
+                let orphan = task.state == TaskState::Zombie
+                    && !s.tasks.iter().any(|p| {
+                        p.pid == task.parent && matches!(p.state, TaskState::Running | TaskState::Ready)
+                    });
+                if task.state == TaskState::Dead || orphan {
+                    let old_stack = task.kstack_base;
+                    let old_cr3 = task.cr3;
                     s.tasks[i] = TaskStruct::empty();
                     found = Some((i, old_stack, old_cr3));
                     break;
@@ -242,6 +253,7 @@ pub fn reap_dead() {
 }
 
 pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
+    let parent = current_pid();
     let stack_base = kmalloc(STACK_SIZE);
     if stack_base.is_null() {
         return None;
@@ -291,6 +303,7 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
                 exit_code: 0,
                 uid: 0,
                 gid: 0,
+                parent,
             };
             Some(pid)
         } else {
@@ -319,6 +332,7 @@ pub fn spawn_user(
     argc: u64,
     argv: u64,
 ) -> Option<u32> {
+    let parent = current_pid();
     let stack_base = kmalloc(STACK_SIZE);
     if stack_base.is_null() {
         return None;
@@ -367,6 +381,7 @@ pub fn spawn_user(
                 exit_code: 0,
                 uid: 0,
                 gid: 0,
+                parent,
             };
             Some(pid)
         } else {
@@ -465,7 +480,7 @@ pub fn wait_for_quiet(pid: u32) -> Option<i64> {
         };
         match state {
             None => return None,
-            Some((TaskState::Dead, code)) => break code,
+            Some((TaskState::Dead, code)) | Some((TaskState::Zombie, code)) => break code,
             Some(_) => {}
         }
         unsafe {
@@ -476,6 +491,15 @@ pub fn wait_for_quiet(pid: u32) -> Option<i64> {
             }
         }
     };
+    // Код выхода забран — зомби собран, слот можно освобождать.
+    {
+        let mut s = SCHED.lock();
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.pid == pid) {
+            if t.state == TaskState::Zombie {
+                t.state = TaskState::Dead;
+            }
+        }
+    }
     if irq_was_on {
         unsafe { io::sti(); }
     }
@@ -522,7 +546,7 @@ pub fn wait_for(pid: u32) -> Option<i64> {
                 }
                 return None;
             }
-            Some((TaskState::Dead, code)) => break code,
+            Some((TaskState::Dead, code)) | Some((TaskState::Zombie, code)) => break code,
             Some(_) => {}
         }
         unsafe {
@@ -537,6 +561,12 @@ pub fn wait_for(pid: u32) -> Option<i64> {
     {
         let mut s = SCHED.lock();
         s.fg_pop(depth);
+        // Родитель забрал код выхода — слот можно освобождать.
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.pid == pid) {
+            if t.state == TaskState::Zombie {
+                t.state = TaskState::Dead;
+            }
+        }
     }
     if irq_was_on {
         unsafe { io::sti(); }
@@ -553,7 +583,7 @@ pub fn exit_current(code: i64) -> ! {
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let cur = s.current;
-        s.tasks[cur].state = TaskState::Dead;
+        s.tasks[cur].state = TaskState::Zombie;
         s.tasks[cur].exit_code = code;
     });
     // schedule() возвращает управление, если готовых задач нет. Завершающаяся
@@ -680,7 +710,8 @@ pub fn ps_lines(out: &mut [u8]) -> usize {
         let st = match t.state {
             TaskState::Running => "R",
             TaskState::Ready => "S",
-            TaskState::Dead => "Z",
+            TaskState::Zombie => "Z",
+            TaskState::Dead => "X",
             TaskState::Unused => "?",
         };
         let _ = writeln!(w, "  {:>3}  {:<6}  {:>5}  [{}]", t.pid, st, t.ticks, task_name(t));
@@ -698,6 +729,7 @@ pub fn ps_dump() {
             let st = match t.state {
                 TaskState::Running => "R      ",
                 TaskState::Ready => "S/Ready",
+                TaskState::Zombie => "Z/Zombie",
                 TaskState::Dead => "Z/Dead ",
                 TaskState::Unused => "",
             };

@@ -333,6 +333,9 @@ def filesystem_test():
             assert b'operation not permitted' in out, out
             out = vm.command('ps')
             assert b'PID' in out and b'STATE' in out, out
+            # Дети собраны родителем: ни зомби, ни освобождённых имён не осталось.
+            assert b'[hello]' not in out, out
+            assert b' Z ' not in out, out
             out = vm.command('nosuchcmd')
             assert b'unknown command' in out, out
             # Ctrl+C at the prompt cancels the line but must not kill the shell.

@@ -130,9 +130,8 @@ fn cmd_ring3test() {
         crate::printk!("ring3test: scheduler full\n");
         return;
     };
-    while sched::is_pid_alive(pid_a) {
-        unsafe { hlt(); }
-    }
+    // Ждём и собираем код выхода: зомби освобождается только сборщиком.
+    let _ = sched::wait_for(pid_a);
 
     // 2) Process B: attempts direct read from kernel memory [0x100000] -> #PF killed
     let prog_b: [u8; 7] = [
@@ -147,9 +146,7 @@ fn cmd_ring3test() {
         crate::printk!("ring3test: scheduler full\n");
         return;
     };
-    while sched::is_pid_alive(pid_b) {
-        unsafe { hlt(); }
-    }
+    let _ = sched::wait_for(pid_b);
     sched::reap_dead();
     crate::printk!("ring3test: kernel survived both Ring 3 tests!\n");
 }
@@ -166,7 +163,8 @@ fn cmd_run(args: &str) {
     let argc = crate::kernel::exec::build_argv(name, rest, &mut argv);
     match crate::kernel::exec::spawn_program(&argv[..argc]) {
         Ok(pid) => {
-            let code = sched::wait_for_quiet(pid).unwrap_or(-1);
+            // Обычное ожидание: регистрирует передний план и собирает зомби.
+            let code = sched::wait_for(pid).unwrap_or(-1);
             sched::reap_dead();
             if code != 0 {
                 crate::printk!("run: {} exited with code {}\n", name, code);
