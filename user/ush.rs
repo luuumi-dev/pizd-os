@@ -243,13 +243,25 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                     print("cat: bad path\n");
                     continue;
                 };
-                let mut buf = [0u8; FILE_BUF];
-                let r = fread(full, &mut buf);
-                if r < 0 {
-                    print_errno(full, r);
-                } else {
-                    write(1, &buf[..r as usize]);
+                // Читаем порциями через дескриптор: так проверяются смещения.
+                let fd = open(full, O_RDONLY);
+                if fd < 0 {
+                    print_errno(full, fd);
+                    continue;
                 }
+                let mut buf = [0u8; 512];
+                loop {
+                    let n = read(fd as u64, &mut buf);
+                    if n < 0 {
+                        print_errno(full, n);
+                        break;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    write(1, &buf[..n as usize]);
+                }
+                close(fd as u64);
             }
             "edit" => {
                 let mut pbuf = [0u8; PATH_BUF];

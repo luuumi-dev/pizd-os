@@ -692,6 +692,131 @@ pub fn read_file(path: &str, out: &mut [u8]) -> Result<(usize, FileKind), &'stat
     Ok((size, file_kind))
 }
 
+/// Метаданные узла без чтения содержимого.
+pub fn stat(path: &str) -> Result<(Kind, usize), &'static str> {
+    let Some(path) = normalize(path) else {
+        return Err("invalid path");
+    };
+    if !virtio_blk::is_ready() {
+        return Err("no block device");
+    }
+    let mut fs = FS.lock();
+    if !fs.mounted {
+        return Err("not mounted");
+    }
+    fs.load_table()?;
+    let idx = fs.resolve(path)?;
+    let (kind, size, _, _) = fs.inode_meta(idx)?;
+    Ok((Kind::from_u8(kind), size))
+}
+
+/// Читает диапазон файла, не меняя ничего на диске.
+pub fn read_at(path: &str, offset: usize, out: &mut [u8]) -> Result<usize, &'static str> {
+    let Some(path) = normalize(path) else {
+        return Err("invalid path");
+    };
+    if !virtio_blk::is_ready() {
+        return Err("no block device");
+    }
+    let mut fs = FS.lock();
+    if !fs.mounted {
+        return Err("not mounted");
+    }
+    fs.load_table()?;
+    let idx = fs.resolve(path)?;
+    let (kind, size, count, blocks) = fs.inode_meta(idx)?;
+    if kind == KIND_DIR {
+        return Err("is a directory");
+    }
+    if offset >= size || out.is_empty() {
+        return Ok(0);
+    }
+    let want = (size - offset).min(out.len());
+    let mut done = 0usize;
+    while done < want {
+        let pos = offset + done;
+        let blk = pos / BLOCK_SIZE;
+        if blk >= count as usize {
+            break;
+        }
+        fs.read_block(blocks[blk] as u64)?;
+        let within = pos % BLOCK_SIZE;
+        let chunk = (BLOCK_SIZE - within).min(want - done);
+        out[done..done + chunk].copy_from_slice(&fs.blk[within..within + chunk]);
+        done += chunk;
+    }
+    Ok(done)
+}
+
+/// Пишет диапазон, при необходимости выделяя блоки. Возвращает число байт.
+pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<usize, &'static str> {
+    let Some(path) = normalize(path) else {
+        return Err("invalid path");
+    };
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let end = offset + data.len();
+    if end > MAX_FILE_SIZE {
+        return Err("file too large for RUSTFS (max 64 KiB)");
+    }
+    if !virtio_blk::is_ready() {
+        return Err("no block device");
+    }
+    let mut fs = FS.lock();
+    if !fs.mounted {
+        return Err("not mounted");
+    }
+    fs.load_table()?;
+    let idx = fs.resolve(path)?;
+    let (kind, mut size, mut count, mut blocks) = fs.inode_meta(idx)?;
+    if kind == KIND_DIR {
+        return Err("is a directory");
+    }
+
+    let need = end.div_ceil(BLOCK_SIZE);
+    if need > DIRECT_BLOCKS {
+        return Err("file too large for RUSTFS (max 64 KiB)");
+    }
+    if need > count as usize {
+        let mut bitmap = fs.used_bitmap(Some(idx));
+        let mut hint = DATA_START;
+        for slot in blocks.iter_mut().take(need).skip(count as usize) {
+            let block = fs.alloc_block(&mut bitmap, &mut hint)?;
+            *slot = block;
+            // Новый блок должен читаться нулями, а не мусором с диска.
+            fs.blk.fill(0);
+            fs.write_block(block as u64)?;
+        }
+        count = need as u32;
+    }
+
+    let mut done = 0usize;
+    while done < data.len() {
+        let pos = offset + done;
+        let blk = pos / BLOCK_SIZE;
+        fs.read_block(blocks[blk] as u64)?;
+        let within = pos % BLOCK_SIZE;
+        let chunk = (BLOCK_SIZE - within).min(data.len() - done);
+        fs.blk[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
+        fs.write_block(blocks[blk] as u64)?;
+        done += chunk;
+    }
+
+    if end > size {
+        size = end;
+    }
+    let inode = fs.inode_mut(idx);
+    put_u32(inode, I_SIZE, size as u32);
+    put_u32(inode, I_BLOCKS, count);
+    for (i, block) in blocks.iter().enumerate().take(count as usize) {
+        put_u32(inode, I_BLOCK0 + i * 4, *block);
+    }
+    fs.store_table()?;
+    virtio_blk::flush()?;
+    Ok(data.len())
+}
+
 pub fn remove(path: &str) -> Result<(), &'static str> {
     let Some(path) = normalize(path) else {
         return Err("invalid path");

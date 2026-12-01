@@ -111,6 +111,16 @@ fn fs_errno(e: &'static str) -> u64 {
         "file too large for RUSTFS (max 64 KiB)" => 28, // ENOSPC
         "RUSTFS: not enough free space" => 28,
         "not mounted" => 5,                  // EIO
+        "is a directory" => 21,              // EISDIR
+        "not a directory" => 20,             // ENOTDIR
+        "bad file descriptor" => 9,          // EBADF
+        "too many open files" => 24,         // EMFILE
+        "interrupted" => 4,                  // EINTR
+        "path too long" => 36,               // ENAMETOOLONG
+        "invalid argument" => 22,            // EINVAL
+        "no such device" => 6,               // ENXIO
+        "device does not support buffered reads" => 19, // ENODEV
+        "already exists" => 17,              // EEXIST
         _ => 5,
     };
     (-code) as u64
@@ -159,11 +169,12 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
             let from_user = (tf.cs & 3) == 3;
             match tf.rax {
                 abi::SYS_WRITE => {
-                    // SYS_WRITE(fd, buf, len)
+                    // SYS_WRITE(fd, buf, len) через таблицу дескрипторов
+                    let fd = tf.rdi as u32;
                     let ptr = tf.rsi;
                     let len = tf.rdx as usize;
-                    if len > 4096 {
-                        tf.rax = (-14i64) as u64; // -EFAULT
+                    if len == 0 {
+                        tf.rax = 0;
                         return;
                     }
                     if from_user {
@@ -173,28 +184,69 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                             return;
                         }
                     }
-                    if ptr != 0 {
-                        let slice = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-                        if let Ok(s) = core::str::from_utf8(slice) {
-                            crate::printk!("{}", s);
-                            tf.rax = len as u64;
-                        } else {
-                            tf.rax = (-14i64) as u64;
-                        }
-                    } else {
+                    let data = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::kernel::vfs::write(slot, fd, data) {
+                        Ok(n) => n as u64,
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                abi::SYS_OPEN => {
+                    // SYS_OPEN(path, path_len, flags) -> fd
+                    let Some(path) = user_path(tf.rdi, tf.rsi) else {
                         tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::kernel::vfs::open(slot, path, tf.rdx as u32) {
+                        Ok(fd) => fd as u64,
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                abi::SYS_CLOSE => {
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::kernel::vfs::close(slot, tf.rdi as u32) {
+                        Ok(()) => 0,
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                abi::SYS_LSEEK => {
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::kernel::vfs::lseek(
+                        slot,
+                        tf.rdi as u32,
+                        tf.rsi as i64,
+                        tf.rdx,
+                    ) {
+                        Ok(offset) => offset,
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                abi::SYS_FSTAT => {
+                    // SYS_FSTAT(fd, buf, len) -> 24 байта: kind, size, offset
+                    let fd = tf.rdi as u32;
+                    let ptr = tf.rsi;
+                    let len = tf.rdx as usize;
+                    if from_user {
+                        let cr3 = unsafe { crate::arch::x86_64::io::read_cr3() };
+                        if !crate::mm::vmm::is_user_range_mapped(cr3, ptr, len, true) {
+                            tf.rax = (-14i64) as u64;
+                            return;
+                        }
                     }
+                    let out = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::kernel::vfs::fstat(slot, fd, out) {
+                        Ok(n) => n as u64,
+                        Err(e) => fs_errno(e),
+                    };
                 }
                 abi::SYS_GETPID => {
-                    // SYS_GETPID
                     tf.rax = sched::current_pid() as u64;
                 }
                 abi::SYS_READ => {
-                    // SYS_READ(fd, buf, len) — пока только консоль (fd 0)
-                    if tf.rdi != 0 {
-                        tf.rax = (-9i64) as u64; // -EBADF
-                        return;
-                    }
+                    // SYS_READ(fd, buf, len) через таблицу дескрипторов
+                    let fd = tf.rdi as u32;
                     let ptr = tf.rsi;
                     let len = tf.rdx as usize;
                     if len == 0 {
@@ -208,23 +260,12 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                             return;
                         }
                     }
-                    let mut line = [0u8; crate::drivers::tty::LINE_MAX];
-                    // Обработчик int 0x80 выполняется с IF=0, поэтому hlt() в ожидании
-                    // ввода уснул бы навсегда. На время блокирующего чтения включаем
-                    // прерывания; iretq всё равно восстановит IF из кадра.
-                    unsafe { crate::arch::x86_64::io::sti(); }
-                    let res = crate::drivers::tty::read_line("", &mut line);
-                    unsafe { crate::arch::x86_64::io::cli(); }
-                    match res {
-                        Some(s) => {
-                            let n = s.len().min(len);
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(s.as_ptr(), ptr as *mut u8, n);
-                            }
-                            tf.rax = n as u64;
-                        }
-                        None => tf.rax = (-4i64) as u64, // -EINTR
-                    }
+                    let out = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::kernel::vfs::read(slot, fd, out) {
+                        Ok(n) => n as u64,
+                        Err(e) => fs_errno(e),
+                    };
                 }
                 abi::SYS_FREAD => {
                     // SYS_FREAD(path_ptr, path_len, buf, len)

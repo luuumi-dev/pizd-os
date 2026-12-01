@@ -134,6 +134,13 @@ pub fn read_into(name: &str, out: &mut [u8]) -> Result<(usize, FileKind), &'stat
     Ok((f.size, f.kind))
 }
 
+/// Метаданные файла без копирования содержимого.
+pub fn stat(name: &str) -> Option<(FileKind, usize)> {
+    let fs = RAMFS.lock();
+    let idx = fs.find_idx(name)?;
+    Some((fs.files[idx].kind, fs.files[idx].size))
+}
+
 /// Читает диапазон файла. Возвращает число прочитанных байт.
 pub fn read_at(name: &str, offset: usize, out: &mut [u8]) -> Result<usize, &'static str> {
     let fs = RAMFS.lock();

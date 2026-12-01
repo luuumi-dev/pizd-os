@@ -213,14 +213,15 @@ pub fn reap_dead() {
                     let old_stack = s.tasks[i].kstack_base;
                     let old_cr3 = s.tasks[i].cr3;
                     s.tasks[i] = TaskStruct::empty();
-                    found = Some((old_stack, old_cr3));
+                    found = Some((i, old_stack, old_cr3));
                     break;
                 }
             }
             found
         };
         match reaped {
-            Some((stk, cr3)) => {
+            Some((slot, stk, cr3)) => {
+                crate::kernel::vfs::close_all(slot);
                 if !stk.is_null() {
                     kfree(stk);
                 }
@@ -261,11 +262,13 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
     let kcr3 = vmm::kernel_pml4();
     let mut old_reap = core::ptr::null_mut();
     let mut old_cr3 = 0u64;
+    let mut new_slot = None;
     let pid_opt = {
         let mut s = SCHED.lock();
         if let Some((i, reap, cr3)) = alloc_slot_and_reap(&mut s) {
             old_reap = reap;
             old_cr3 = cr3;
+            new_slot = Some(i);
             let pid = s.next_pid;
             s.next_pid += 1;
             s.tasks[i] = TaskStruct {
@@ -293,6 +296,8 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
     }
     if pid_opt.is_none() {
         kfree(stack_base);
+    } else if let Some(slot) = new_slot {
+        crate::kernel::vfs::init_task(slot);
     }
     pid_opt
 }
@@ -331,11 +336,13 @@ pub fn spawn_user(
 
     let mut old_reap = core::ptr::null_mut();
     let mut old_cr3 = 0u64;
+    let mut new_slot = None;
     let pid_opt = {
         let mut s = SCHED.lock();
         if let Some((i, reap, cr3)) = alloc_slot_and_reap(&mut s) {
             old_reap = reap;
             old_cr3 = cr3;
+            new_slot = Some(i);
             let pid = s.next_pid;
             s.next_pid += 1;
             s.tasks[i] = TaskStruct {
@@ -363,8 +370,15 @@ pub fn spawn_user(
     }
     if pid_opt.is_none() {
         kfree(stack_base);
+    } else if let Some(slot) = new_slot {
+        crate::kernel::vfs::init_task(slot);
     }
     pid_opt
+}
+
+pub fn current_slot() -> usize {
+    let s = SCHED.lock();
+    s.current
 }
 
 pub fn current_pid() -> u32 {

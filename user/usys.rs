@@ -116,6 +116,31 @@ pub fn mkdir(path: &str) -> i64 {
     syscall3(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0)
 }
 
+pub fn open(path: &str, flags: u32) -> i64 {
+    syscall3(
+        SYS_OPEN,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        flags as u64,
+    )
+}
+
+pub fn close(fd: u64) -> i64 {
+    syscall3(SYS_CLOSE, fd, 0, 0)
+}
+
+pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
+    syscall3(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
+    syscall3(SYS_LSEEK, fd, offset as u64, whence)
+}
+
+pub fn fstat(fd: u64, buf: &mut [u8]) -> i64 {
+    syscall3(SYS_FSTAT, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
 pub fn getpid() -> u64 {
     syscall3(SYS_GETPID, 0, 0, 0) as u64
 }

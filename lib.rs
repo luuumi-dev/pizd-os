@@ -50,6 +50,7 @@ pub mod kernel {
     pub mod printk;
     pub mod sched;
     pub mod sync;
+    pub mod vfs;
 }
 
 pub mod mm {

@@ -1,0 +1,382 @@
+//! Файловые дескрипторы и открытые файлы.
+//!
+//! Модель: таблица дескрипторов принадлежит процессу, а открытый файл
+//! (смещение, флаги) — отдельная сущность со счётчиком ссылок. `dup` и будущий
+//! `fork` делят одну запись, поэтому смещение у них общее.
+//!
+//! Ограничение: в открытом файле хранится нормализованный путь, а не
+//! идентификатор узла. Переименования в системе нет, поэтому путь не устаревает;
+//! когда появятся `rename`/`link`, здесь нужно будет хранить идентификатор.
+//!
+//! Блокировки: снимок записи берётся под замком и отпускается до обращения к
+//! файловой системе. Порядок — SCHED → VFS → FS, обратного вызова нет.
+
+use crate::fs::mount::{self, MAX_PATH};
+use crate::fs::path::{self, Kind};
+use crate::fs::ramfs::FileKind;
+use crate::kernel::sync::IrqSpinLock;
+
+pub const MAX_FD: usize = 16;
+pub const MAX_TASKS: usize = 8;
+const MAX_OFD: usize = 32;
+
+pub use crate::abi::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
+pub use crate::abi::{SEEK_CUR, SEEK_END, SEEK_SET};
+
+/// Размер структуры, которую отдаёт fstat: kind u32, size u64, offset u64.
+pub const STAT_SIZE: usize = 24;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Target {
+    File,
+    Console,
+    Null,
+}
+
+#[derive(Copy, Clone)]
+struct OpenFile {
+    used: bool,
+    refs: u16,
+    target: Target,
+    path: [u8; MAX_PATH],
+    path_len: usize,
+    offset: u64,
+    flags: u32,
+    size: usize,
+}
+
+impl OpenFile {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            refs: 0,
+            target: Target::File,
+            path: [0; MAX_PATH],
+            path_len: 0,
+            offset: 0,
+            flags: 0,
+            size: 0,
+        }
+    }
+
+    fn path_str(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.path_len]).unwrap_or("")
+    }
+}
+
+/// Снимок открытого файла, снятый под замком.
+#[derive(Copy, Clone)]
+struct Snapshot {
+    ofd: usize,
+    target: Target,
+    path: [u8; MAX_PATH],
+    path_len: usize,
+    offset: u64,
+    flags: u32,
+    size: usize,
+}
+
+impl Snapshot {
+    fn path_str(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.path_len]).unwrap_or("")
+    }
+}
+
+struct Tables {
+    fds: [[u16; MAX_FD]; MAX_TASKS],
+    ofds: [OpenFile; MAX_OFD],
+}
+
+impl Tables {
+    const fn new() -> Self {
+        Self {
+            fds: [[u16::MAX; MAX_FD]; MAX_TASKS],
+            ofds: [OpenFile::empty(); MAX_OFD],
+        }
+    }
+
+    fn alloc_ofd(&mut self, file: OpenFile) -> Option<u16> {
+        let idx = self.ofds.iter().position(|o| !o.used)?;
+        self.ofds[idx] = file;
+        self.ofds[idx].used = true;
+        Some(idx as u16)
+    }
+
+    fn alloc_fd(&mut self, slot: usize, ofd: u16) -> Option<u32> {
+        let idx = self.fds[slot].iter().position(|f| *f == u16::MAX)?;
+        self.fds[slot][idx] = ofd;
+        Some(idx as u32)
+    }
+
+    fn snapshot(&self, slot: usize, fd: u32) -> Option<Snapshot> {
+        if slot >= MAX_TASKS || fd as usize >= MAX_FD {
+            return None;
+        }
+        let ofd_idx = self.fds[slot][fd as usize];
+        if ofd_idx == u16::MAX {
+            return None;
+        }
+        let ofd = &self.ofds[ofd_idx as usize];
+        if !ofd.used {
+            return None;
+        }
+        Some(Snapshot {
+            ofd: ofd_idx as usize,
+            target: ofd.target,
+            path: ofd.path,
+            path_len: ofd.path_len,
+            offset: ofd.offset,
+            flags: ofd.flags,
+            size: ofd.size,
+        })
+    }
+
+    fn drop_ofd(&mut self, idx: usize) {
+        if idx >= MAX_OFD || !self.ofds[idx].used {
+            return;
+        }
+        self.ofds[idx].refs = self.ofds[idx].refs.saturating_sub(1);
+        if self.ofds[idx].refs == 0 {
+            self.ofds[idx] = OpenFile::empty();
+        }
+    }
+}
+
+static VFS: IrqSpinLock<Tables> = IrqSpinLock::new(Tables::new());
+
+/// Готовит таблицу дескрипторов для задачи: stdin/stdout/stderr — консоль.
+pub fn init_task(slot: usize) {
+    if slot >= MAX_TASKS {
+        return;
+    }
+    let mut t = VFS.lock();
+    t.fds[slot] = [u16::MAX; MAX_FD];
+    let console = OpenFile {
+        used: true,
+        refs: 3,
+        target: Target::Console,
+        path: [0; MAX_PATH],
+        path_len: 0,
+        offset: 0,
+        flags: O_RDWR,
+        size: 0,
+    };
+    let mut console = console;
+    let text = b"/dev/console";
+    console.path[..text.len()].copy_from_slice(text);
+    console.path_len = text.len();
+    let Some(ofd) = t.alloc_ofd(console) else {
+        return;
+    };
+    t.fds[slot][0] = ofd;
+    t.fds[slot][1] = ofd;
+    t.fds[slot][2] = ofd;
+}
+
+/// Закрывает все дескрипторы задачи при её завершении.
+pub fn close_all(slot: usize) {
+    if slot >= MAX_TASKS {
+        return;
+    }
+    let mut t = VFS.lock();
+    for fd in 0..MAX_FD {
+        let ofd = t.fds[slot][fd];
+        if ofd != u16::MAX {
+            t.drop_ofd(ofd as usize);
+            t.fds[slot][fd] = u16::MAX;
+        }
+    }
+}
+
+pub fn open(slot: usize, raw_path: &str, flags: u32) -> Result<u32, &'static str> {
+    if slot >= MAX_TASKS {
+        return Err("bad task");
+    }
+    let mut norm = [0u8; MAX_PATH];
+    let Some(len) = mount::normalize(raw_path, &mut norm) else {
+        return Err("path too long");
+    };
+    if len == 0 {
+        return Err("is a directory");
+    }
+    let full = core::str::from_utf8(&norm[..len]).map_err(|_| "bad path")?;
+
+    let stat = match path::stat(full) {
+        Ok(s) => Some(s),
+        Err("not found") => None,
+        Err(e) => return Err(e),
+    };
+    let (kind, size) = match stat {
+        Some((kind, size)) => (kind, size),
+        None => {
+            if flags & O_CREAT == 0 {
+                return Err("not found");
+            }
+            path::write(full, &[], FileKind::Text)?;
+            path::stat(full)?
+        }
+    };
+    if kind == Kind::Dir {
+        return Err("is a directory");
+    }
+    if flags & O_TRUNC != 0 && kind == Kind::File {
+        path::write(full, &[], FileKind::Text)?;
+    }
+
+    let target = match full {
+        "/dev/console" | "/dev/tty" => Target::Console,
+        "/dev/null" => Target::Null,
+        _ => Target::File,
+    };
+    let size = if target == Target::File && flags & O_TRUNC != 0 {
+        0
+    } else {
+        size
+    };
+
+    let mut file = OpenFile {
+        used: true,
+        refs: 1,
+        target,
+        path: [0; MAX_PATH],
+        path_len: len,
+        offset: if flags & O_APPEND != 0 { size as u64 } else { 0 },
+        flags,
+        size,
+    };
+    file.path[..len].copy_from_slice(&norm[..len]);
+
+    let mut t = VFS.lock();
+    let Some(ofd) = t.alloc_ofd(file) else {
+        return Err("too many open files");
+    };
+    match t.alloc_fd(slot, ofd) {
+        Some(fd) => Ok(fd),
+        None => {
+            t.drop_ofd(ofd as usize);
+            Err("too many open files")
+        }
+    }
+}
+
+pub fn close(slot: usize, fd: u32) -> Result<(), &'static str> {
+    if slot >= MAX_TASKS || fd as usize >= MAX_FD {
+        return Err("bad file descriptor");
+    }
+    let mut t = VFS.lock();
+    let ofd = t.fds[slot][fd as usize];
+    if ofd == u16::MAX {
+        return Err("bad file descriptor");
+    }
+    t.fds[slot][fd as usize] = u16::MAX;
+    t.drop_ofd(ofd as usize);
+    Ok(())
+}
+
+pub fn read(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str> {
+    let snap = {
+        let t = VFS.lock();
+        t.snapshot(slot, fd).ok_or("bad file descriptor")?
+    };
+    match snap.target {
+        Target::Null => Ok(0),
+        Target::Console => {
+            // Блокирующее чтение: обработчик int 0x80 работает с IF=0.
+            let mut line = [0u8; crate::drivers::tty::LINE_MAX];
+            unsafe { crate::arch::x86_64::io::sti(); }
+            let res = crate::drivers::tty::read_line("", &mut line);
+            unsafe { crate::arch::x86_64::io::cli(); }
+            match res {
+                Some(text) => {
+                    let n = text.len().min(out.len());
+                    out[..n].copy_from_slice(&text.as_bytes()[..n]);
+                    Ok(n)
+                }
+                None => Err("interrupted"),
+            }
+        }
+        Target::File => {
+            let n = path::read_at(snap.path_str(), snap.offset as usize, out)?;
+            let mut t = VFS.lock();
+            if let Some(ofd) = t.ofds.get_mut(snap.ofd) {
+                if ofd.used {
+                    ofd.offset += n as u64;
+                }
+            }
+            Ok(n)
+        }
+    }
+}
+
+pub fn write(slot: usize, fd: u32, data: &[u8]) -> Result<usize, &'static str> {
+    let snap = {
+        let t = VFS.lock();
+        t.snapshot(slot, fd).ok_or("bad file descriptor")?
+    };
+    match snap.target {
+        Target::Null => Ok(data.len()),
+        Target::Console => {
+            if let Ok(text) = core::str::from_utf8(data) {
+                crate::printk!("{}", text);
+            }
+            Ok(data.len())
+        }
+        Target::File => {
+            let offset = if snap.flags & O_APPEND != 0 {
+                snap.size as u64
+            } else {
+                snap.offset
+            };
+            let n = path::write_at(snap.path_str(), offset as usize, data)?;
+            let mut t = VFS.lock();
+            if let Some(ofd) = t.ofds.get_mut(snap.ofd) {
+                if ofd.used {
+                    ofd.offset = offset + n as u64;
+                    if ofd.offset as usize > ofd.size {
+                        ofd.size = ofd.offset as usize;
+                    }
+                }
+            }
+            Ok(n)
+        }
+    }
+}
+
+pub fn lseek(slot: usize, fd: u32, offset: i64, whence: u64) -> Result<u64, &'static str> {
+    let mut t = VFS.lock();
+    let snap = t.snapshot(slot, fd).ok_or("bad file descriptor")?;
+    let base = match whence {
+        SEEK_SET => 0i64,
+        SEEK_CUR => snap.offset as i64,
+        SEEK_END => snap.size as i64,
+        _ => return Err("invalid argument"),
+    };
+    let next = base.checked_add(offset).ok_or("invalid argument")?;
+    if next < 0 {
+        return Err("invalid argument");
+    }
+    if let Some(ofd) = t.ofds.get_mut(snap.ofd) {
+        ofd.offset = next as u64;
+    }
+    Ok(next as u64)
+}
+
+/// Записывает в буфер: kind u32, size u64, offset u64.
+pub fn fstat(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str> {
+    let snap = {
+        let t = VFS.lock();
+        t.snapshot(slot, fd).ok_or("bad file descriptor")?
+    };
+    if out.len() < STAT_SIZE {
+        return Err("buffer too small for file");
+    }
+    let kind: u32 = match snap.target {
+        Target::Console | Target::Null => 2,
+        Target::File => 0,
+    };
+    out[..4].copy_from_slice(&kind.to_le_bytes());
+    out[4..12].copy_from_slice(&(snap.size as u64).to_le_bytes());
+    out[12..20].copy_from_slice(&snap.offset.to_le_bytes());
+    out[20..24].copy_from_slice(&0u32.to_le_bytes());
+    Ok(STAT_SIZE)
+}

@@ -59,6 +59,19 @@ pub const SYS_UNLINK: u64 = 19;
 /// `getdents(fd, buf, len) -> bytes | -errno`
 pub const SYS_GETDENTS: u64 = 20;
 
+// --- Флаги open ---
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+
+// --- whence для lseek ---
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+
 // --- Диагностика и временные расширения (128..=255) ---
 /// `ps(buf, len) -> bytes`
 pub const SYS_PS: u64 = 128;
@@ -81,11 +94,11 @@ pub struct SyscallSpec {
 pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_READ, name: "read", argc: 3, implemented: true },
     SyscallSpec { num: SYS_WRITE, name: "write", argc: 3, implemented: true },
-    SyscallSpec { num: SYS_OPEN, name: "open", argc: 3, implemented: false },
-    SyscallSpec { num: SYS_CLOSE, name: "close", argc: 1, implemented: false },
-    SyscallSpec { num: SYS_LSEEK, name: "lseek", argc: 3, implemented: false },
+    SyscallSpec { num: SYS_OPEN, name: "open", argc: 3, implemented: true },
+    SyscallSpec { num: SYS_CLOSE, name: "close", argc: 1, implemented: true },
+    SyscallSpec { num: SYS_LSEEK, name: "lseek", argc: 3, implemented: true },
     SyscallSpec { num: SYS_STAT, name: "stat", argc: 4, implemented: false },
-    SyscallSpec { num: SYS_FSTAT, name: "fstat", argc: 3, implemented: false },
+    SyscallSpec { num: SYS_FSTAT, name: "fstat", argc: 3, implemented: true },
     SyscallSpec { num: SYS_DUP, name: "dup", argc: 1, implemented: false },
     SyscallSpec { num: SYS_GETPID, name: "getpid", argc: 0, implemented: true },
     SyscallSpec { num: SYS_GETPPID, name: "getppid", argc: 0, implemented: false },

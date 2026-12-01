@@ -263,6 +263,12 @@ def filesystem_test():
             assert b'RUSTFS created' in vm.command('mkfs')
             assert b'installed' in vm.command('install hello.elf /mnt/hello.elf')
 
+            # File larger than the 512-byte read buffer, created in the kernel
+            # shell (ush has 'edit', not 'write').
+            lines = [f'line-{i:02d} ' + 'x' * 30 for i in range(1, 16)]
+            out = vm.write_file('/mnt/big.txt', lines)
+            assert b'saved /mnt/big.txt' in out, out
+
             vm.process.stdin.write(b'run ush.elf\n')
             vm.process.stdin.flush()
             vm.until(USH_PROMPT)
@@ -285,13 +291,15 @@ def filesystem_test():
             out = vm.command('cd /mnt')
             out = vm.command('ls')
             assert b'hello.elf' in out, out
-            # ush keeps a 4 KiB read buffer, so a 9 KiB ELF must fail honestly.
-            out = vm.command('cat /mnt/hello.elf')
-            assert b'result too large' in out, out
             out = vm.command('run hello.elf')
             assert b'hello from Rust Ring 3!' in out and b'[exit 0]' in out, out
             out = vm.command('run /mnt/hello.elf')
             assert b'hello from Rust Ring 3!' in out, out
+            # Sequential reads through a descriptor: the file is larger than the
+            # 512-byte buffer, so cat must continue from the updated offset.
+            out = vm.command('cat /mnt/big.txt')
+            assert b'line-01' in out and b'line-15' in out, out
+            assert out.count(b'line-') == 15, out
             out = vm.command('ps')
             assert b'PID' in out and b'STATE' in out, out
             out = vm.command('nosuchcmd')

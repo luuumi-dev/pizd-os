@@ -23,7 +23,9 @@ pub fn write_byte(b: u8) {
     }
 }
 
-const PENDING_CAP: usize = 128;
+// Таймер забирает UART в этот буфер, поэтому он должен вмещать пакетную
+// вставку целиком: иначе ввод теряется при быстрой отправке.
+const PENDING_CAP: usize = 1024;
 
 struct Pending {
     buf: [u8; PENDING_CAP],
