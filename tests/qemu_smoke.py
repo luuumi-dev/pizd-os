@@ -406,9 +406,14 @@ def network_test():
         assert b'-> 127.0.0.1' in out, out
         out = vm.command('dns bad..name')
         assert b'dns:' in out, out
+        # TCP + HTTP: настоящий запрос к example.com через slirp.
+        # Требует исходящего доступа в сеть у машины, где идут тесты.
+        out = vm.command('http example.com /')
+        assert b'HTTP/1.' in out, out
+        assert b'200 OK' in out, out
     finally:
         vm.close()
-    print('PASS: virtio-net up, ARP+ICMP ping, UDP DNS resolution, negative cases')
+    print('PASS: virtio-net up, ARP+ICMP ping, UDP DNS, TCP+HTTP GET to example.com')
 
 
 if __name__ == '__main__':

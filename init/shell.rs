@@ -308,6 +308,82 @@ fn cmd_dns(arg: &str) {
     }
 }
 
+fn append(out: &mut [u8], len: &mut usize, text: &str) {
+    let bytes = text.as_bytes();
+    let space = out.len().saturating_sub(*len);
+    let n = bytes.len().min(space);
+    out[*len..*len + n].copy_from_slice(&bytes[..n]);
+    *len += n;
+}
+
+fn cmd_http(args: &str) {
+    let mut it = args.split_whitespace();
+    let host = it.next().unwrap_or("");
+    let path = it.next().unwrap_or("/");
+    if host.is_empty() {
+        crate::printk!("usage: http <host> [path]\n");
+        return;
+    }
+    crate::drivers::virtio_net::init();
+    let ip = match crate::net::dns::resolve(host) {
+        Ok(ip) => ip,
+        Err(e) => {
+            crate::printk!("http: dns {}: {}\n", host, e);
+            return;
+        }
+    };
+    crate::printk!("http: {} -> {}.{}.{}.{}:80\n", host, ip[0], ip[1], ip[2], ip[3]);
+
+    let mut conn = match crate::net::tcp::connect(ip, 80, 40000) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::printk!("http: {}\n", e);
+            return;
+        }
+    };
+
+    let mut request = [0u8; 256];
+    let mut len = 0usize;
+    append(&mut request, &mut len, "GET ");
+    append(&mut request, &mut len, path);
+    append(&mut request, &mut len, " HTTP/1.0\r\nHost: ");
+    append(&mut request, &mut len, host);
+    append(&mut request, &mut len, "\r\nConnection: close\r\n\r\n");
+    if let Err(e) = crate::net::tcp::send(&mut conn, &request[..len]) {
+        crate::printk!("http: {}\n", e);
+        return;
+    }
+
+    let mut total = 0usize;
+    let mut shown = 0usize;
+    loop {
+        let mut buf = [0u8; 512];
+        match crate::net::tcp::recv(&mut conn, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                // Показываем только начало ответа: заголовки и первые строки.
+                if shown < 320 {
+                    let take = n.min(320 - shown);
+                    if let Ok(text) = core::str::from_utf8(&buf[..take]) {
+                        crate::printk!("{}", text);
+                    }
+                    shown += take;
+                }
+                if total > 8192 {
+                    break;
+                }
+            }
+            Err(e) => {
+                crate::printk!("\nhttp: {}\n", e);
+                break;
+            }
+        }
+    }
+    let _ = crate::net::tcp::close(&mut conn);
+    crate::printk!("\nhttp: received {} bytes\n", total);
+}
+
 fn cmd_bench() {
     use crate::arch::x86_64::io::{hlt, rdtsc};
     use crate::arch::x86_64::pit;
@@ -551,7 +627,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, ping <a.b.c.d>, dns <name>, run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, ping <a.b.c.d>, dns <name>, http <host> [path], run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -561,6 +637,8 @@ fn exec_cmd(line: &str) {
         cmd_block(args, true);
     } else if let Some(name) = cmd.strip_prefix("run ") {
         cmd_run(name.trim());
+    } else if let Some(args) = cmd.strip_prefix("http ") {
+        cmd_http(args.trim());
     } else if let Some(arg) = cmd.strip_prefix("dns ") {
         cmd_dns(arg.trim());
     } else if let Some(arg) = cmd.strip_prefix("ping ") {

@@ -5,6 +5,7 @@
 //! нормальной моделью интерфейсов.
 
 pub mod dns;
+pub mod tcp;
 pub mod udp;
 
 use crate::arch::x86_64::{io::hlt, pit};
@@ -152,6 +153,35 @@ fn wait_for_frame(deadline_start: u64) -> Option<[u8; 2048]> {
     None
 }
 
+/// Принимает IPv4-пакет. Возвращает (источник, протокол, смещение и длина
+/// полезной нагрузки внутри `buf`).
+pub fn recv_ip(buf: &mut [u8; 2048], timeout_ticks: u64) -> Option<([u8; 4], u8, usize, usize)> {
+    let start = pit::jiffies();
+    while pit::jiffies().wrapping_sub(start) < timeout_ticks {
+        let Some(n) = virtio_net::recv_frame(buf) else {
+            unsafe { hlt(); }
+            continue;
+        };
+        if n < 34 || u16::from_be_bytes([buf[12], buf[13]]) != ETH_IPV4 {
+            continue;
+        }
+        let ip = &buf[14..n];
+        let ihl = ((ip[0] & 0x0F) as usize) * 4;
+        if ihl < 20 {
+            continue;
+        }
+        let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        let end = (14 + total).min(n);
+        if 14 + ihl > end {
+            continue;
+        }
+        let mut src = [0u8; 4];
+        src.copy_from_slice(&ip[12..16]);
+        return Some((src, ip[9], 14 + ihl, end - (14 + ihl)));
+    }
+    None
+}
+
 /// Разрешает IPv4-адрес в MAC через ARP.
 pub fn resolve_mac(target: [u8; 4]) -> Result<[u8; 6], &'static str> {
     arp_request(target)?;
@@ -167,6 +197,20 @@ pub fn resolve_mac(target: [u8; 4]) -> Result<[u8; 6], &'static str> {
         }
     }
     Err("no ARP reply")
+}
+
+/// Находится ли адрес в нашей подсети (10.0.2.0/24).
+fn on_link(ip: [u8; 4]) -> bool {
+    ip[0] == OUR_IP[0] && ip[1] == OUR_IP[1] && ip[2] == OUR_IP[2]
+}
+
+/// MAC для следующего шага: сам адресат, если он в нашей подсети, иначе шлюз.
+pub fn route_mac(dst: [u8; 4]) -> Result<[u8; 6], &'static str> {
+    if on_link(dst) {
+        resolve_mac(dst)
+    } else {
+        resolve_mac(GATEWAY)
+    }
 }
 
 /// Собирает и отправляет IPv4-пакет с заданным протоколом.
@@ -216,7 +260,7 @@ pub fn ping(target: [u8; 4]) -> Result<u64, &'static str> {
         return Err("no network device");
     }
 
-    let mac = resolve_mac(target)?;
+    let mac = route_mac(target)?;
 
     icmp_echo(mac, target, 1)?;
     let sent = pit::jiffies();

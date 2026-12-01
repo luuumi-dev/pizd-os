@@ -1,7 +1,7 @@
 //! UDP поверх IPv4: отправка и приём дейтаграмм.
 
 use crate::arch::x86_64::pit;
-use crate::net::{handle, recv_until, resolve_mac, send_ip, Incoming};
+use crate::net::{handle, recv_until, route_mac, send_ip, Incoming};
 
 pub const PROTO_UDP: u8 = 17;
 
@@ -12,7 +12,7 @@ pub fn send(
     dst_port: u16,
     payload: &[u8],
 ) -> Result<(), &'static str> {
-    let mac = resolve_mac(dst_ip)?;
+    let mac = route_mac(dst_ip)?;
     let mut packet = [0u8; 1500];
     let len = 8 + payload.len();
     packet[0..2].copy_from_slice(&src_port.to_be_bytes());

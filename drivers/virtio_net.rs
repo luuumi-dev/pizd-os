@@ -202,6 +202,9 @@ pub fn init() -> bool {
         net.tx_buf = tx_buf;
 
         // Готовим RX: по одному дескриптору на буфер, все с флагом WRITE.
+        // Счётчик avail обязан расти на каждом буфере: иначе все дескрипторы
+        // попадут в один слот кольца и после первых кадров принимать будет некуда.
+        net.rx.avail_idx = 0;
         let descs = net.rx.q_phys as *mut VirtqDesc;
         for i in 0..RX_BUFFERS {
             let Some(buf) = pmm::alloc_frame() else {
@@ -217,8 +220,8 @@ pub fn init() -> bool {
                 next: 0,
             });
             post_rx(&net.rx, i as u16);
+            net.rx.avail_idx = net.rx.avail_idx.wrapping_add(1);
         }
-        net.rx.avail_idx = RX_BUFFERS as u16;
 
         outb(io_base + REG_STATUS, STATUS_ACK | STATUS_DRIVER | STATUS_DRIVER_OK);
         net.io_base = io_base;
