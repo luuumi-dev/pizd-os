@@ -9,7 +9,8 @@ import tempfile
 import time
 
 
-PROMPT = b'rustos> '
+USH_PROMPT = b'ush$ '
+KERNEL_PROMPT = b'rustos> '
 
 
 class VM:
@@ -24,6 +25,7 @@ class VM:
                                         stderr=subprocess.STDOUT)
         self.log = Path(f'build/qemu-{label}.log').open('wb')
         self.pending = b''
+        self.prompt = USH_PROMPT
 
     def until(self, marker, timeout=15):
         deadline = time.monotonic() + timeout
@@ -44,14 +46,22 @@ class VM:
         return result
 
     def boot(self):
-        result = self.until(PROMPT)
+        result = self.until(USH_PROMPT)
         assert b'selftest PASS' in result, result
+        assert b'ring 3 shell' in result, result
         return result
+
+    def to_kernel(self):
+        """Leave the ring 3 shell for the kernel diagnostic shell."""
+        self.process.stdin.write(b'exit\n')
+        self.process.stdin.flush()
+        self.until(KERNEL_PROMPT)
+        self.prompt = KERNEL_PROMPT
 
     def command(self, cmd):
         self.process.stdin.write(cmd.encode() + b'\n')
         self.process.stdin.flush()
-        return self.until(PROMPT)
+        return self.until(self.prompt)
 
     def send(self, text):
         self.process.stdin.write(text.encode())
@@ -66,7 +76,7 @@ class VM:
             self.process.stdin.write(line.encode() + b'\n')
         self.process.stdin.write(b'.\n')
         self.process.stdin.flush()
-        return self.until(PROMPT)
+        return self.until(self.prompt)
 
     def close(self):
         self.process.terminate()
@@ -89,6 +99,7 @@ def main():
     vm = VM('kernel')
     try:
         assert b'continuing without disk' in vm.boot()
+        vm.to_kernel()
         before = memory_stats(vm.command('free'))
         for _ in range(10):
             out = vm.command('run hello.elf')
@@ -114,6 +125,7 @@ def main():
         vm = VM('disk-write', disk)
         try:
             assert b'virtio-blk: ready (2048 sectors)' in vm.boot()
+            vm.to_kernel()
             assert original.hex().encode() in vm.command('blkread 1')
             assert b'wrote sector 1' in vm.command('blkwrite 1 persistent-from-rust')
             assert b'sector out of range' in vm.command('blkread 2048')
@@ -127,6 +139,7 @@ def main():
         vm = VM('disk-reboot', disk, readonly=True)
         try:
             assert b'virtio-blk: ready' in vm.boot()
+            vm.to_kernel()
             assert expected.hex().encode() in vm.command('blkread 1')
             out = vm.command('blkwrite 1 must-not-write')
             assert b'read-only' in out, out
@@ -148,6 +161,7 @@ def filesystem_test():
         try:
             out = vm.boot()
             assert b'not mounted: no RUSTFS superblock' in out, out
+            vm.to_kernel()
             assert b'RUSTFS created' in vm.command('mkfs')
             assert b'0 files' in vm.command('df')
             assert b'saved /mnt/note (16 bytes)' in vm.write_file('/mnt/note', ['hello from disk'])
@@ -163,12 +177,12 @@ def filesystem_test():
             vm.send('/mnt/u.txt\n')
             vm.until(b'> ')
             vm.send('alpha\nbeta\n.\n')
-            out = vm.until(PROMPT)
+            out = vm.until(vm.prompt)
             assert b'saved 11 bytes to /mnt/u.txt' in out, out
             vm.send('run ucat.elf\n')
             vm.until(b'file: ')
             vm.send('/mnt/u.txt\n')
-            out = vm.until(PROMPT)
+            out = vm.until(vm.prompt)
             assert b'alpha' in out and b'beta' in out, out
             # argv path: no prompt, path comes from the command line.
             out = vm.command('run ucat.elf /mnt/u.txt')
@@ -187,13 +201,14 @@ def filesystem_test():
         try:
             out = vm.boot()
             assert b'mounted at /mnt' in out, out
+            vm.to_kernel()
             assert b'hello from disk' in vm.command('cat /mnt/note')
             out = vm.command('run /mnt/hello.elf')
             assert b'hello from Rust Ring 3!' in out, out
             vm.send('run ucat.elf\n')
             vm.until(b'file: ')
             vm.send('/mnt/u.txt\n')
-            out = vm.until(PROMPT)
+            out = vm.until(vm.prompt)
             assert b'alpha' in out and b'beta' in out, out
             assert b'removed /mnt/note' in vm.command('rm /mnt/note')
             assert b'not found' in vm.command('cat /mnt/note')
@@ -207,11 +222,49 @@ def filesystem_test():
         vm = VM('fs-after-rm', disk)
         try:
             assert b'mounted at /mnt' in vm.boot()
+            vm.to_kernel()
             assert b'not found' in vm.command('cat /mnt/note')
             assert b'hello.elf' in vm.command('ls /mnt')
         finally:
             vm.close()
         print('PASS: RUSTFS mkfs, write, cat, install, run-from-disk, ring3 uedit/ucat via syscalls, mkfs guard, rm, persistence across 3 boots')
+
+    with tempfile.TemporaryDirectory(prefix='qemu-ush-', dir='build') as temp:
+        disk = Path(temp) / 'ush.raw'
+        with disk.open('wb') as f:
+            f.truncate(2 * 1024 * 1024)
+        vm = VM('user-shell', disk)
+        try:
+            vm.boot()
+            vm.to_kernel()
+            assert b'RUSTFS created' in vm.command('mkfs')
+            assert b'installed' in vm.command('install hello.elf /mnt/hello.elf')
+
+            vm.process.stdin.write(b'run ush.elf\n')
+            vm.process.stdin.flush()
+            vm.until(USH_PROMPT)
+            vm.prompt = USH_PROMPT
+
+            out = vm.command('pid')
+            assert b'pid ' in out, out
+            out = vm.command('ls')
+            assert b'hello.elf' in out, out
+            # ush keeps a 4 KiB read buffer, so a 9 KiB ELF must fail honestly.
+            out = vm.command('cat /mnt/hello.elf')
+            assert b'result too large' in out, out
+            out = vm.command('run hello.elf')
+            assert b'hello from Rust Ring 3!' in out and b'[exit 0]' in out, out
+            out = vm.command('run /mnt/hello.elf')
+            assert b'hello from Rust Ring 3!' in out, out
+            out = vm.command('nosuchcmd')
+            assert b'unknown command' in out, out
+            vm.process.stdin.write(b'exit\n')
+            vm.process.stdin.flush()
+            out = vm.until(KERNEL_PROMPT)
+            assert b'bye' in out, out
+        finally:
+            vm.close()
+        print('PASS: ush ring 3 shell boots as init, spawns+waits children, exit returns to the kernel shell')
 
 
 if __name__ == '__main__':

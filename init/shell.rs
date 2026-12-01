@@ -154,70 +154,24 @@ fn cmd_ring3test() {
 }
 
 fn cmd_run(args: &str) {
-    use crate::arch::x86_64::io::hlt;
-    use crate::kernel::elf;
-
     let mut words = args.split_whitespace();
     let Some(name) = words.next() else {
         crate::printk!("usage: run <elf_file> [args...]\n");
         return;
     };
-    let mut argv: [&str; 8] = [""; 8];
-    let mut argc = 0usize;
-    argv[argc] = name;
-    argc += 1;
-    for w in words {
-        if argc == argv.len() {
-            crate::printk!("run: too many arguments (max 7)\n");
-            return;
-        }
-        argv[argc] = w;
-        argc += 1;
-    }
-    let buf_ptr = crate::mm::kmalloc::kmalloc(32768);
-    if buf_ptr.is_null() {
-        crate::printk!("run: out of heap\n");
-        return;
-    }
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 32768) };
-    let res = read_path(name, slice);
-    let loaded = match res {
-        Ok((n, FileKind::Binary)) => elf::load_elf64(&slice[..n], &argv[..argc]),
-        Ok((_, FileKind::Text)) => {
-            crate::mm::kmalloc::kfree(buf_ptr);
-            crate::printk!("run: {} is not a binary\n", name);
-            return;
-        }
-        Err(e) => {
-            crate::mm::kmalloc::kfree(buf_ptr);
-            print_fs_error("run", name, e);
-            return;
-        }
-    };
-    crate::mm::kmalloc::kfree(buf_ptr);
+    let rest = args[name.len()..].trim();
 
-    match loaded {
-        Ok(img) => {
-            if let Some(pid) = sched::spawn_user(
-                "elf64",
-                img.pml4_phys,
-                img.entry_rip,
-                img.user_rsp,
-                img.argc,
-                img.argv,
-            ) {
-                while sched::is_pid_alive(pid) {
-                    unsafe { hlt(); }
-                }
-                sched::reap_dead();
-            } else {
-                crate::mm::vmm::destroy_user_pml4(img.pml4_phys);
-                crate::printk!("run: scheduler full\n");
+    let mut argv: [&str; crate::kernel::exec::MAX_ARGV] = [""; crate::kernel::exec::MAX_ARGV];
+    let argc = crate::kernel::exec::build_argv(name, rest, &mut argv);
+    match crate::kernel::exec::spawn_program(&argv[..argc]) {
+        Ok(pid) => {
+            let code = sched::wait_for(pid).unwrap_or(-1);
+            sched::reap_dead();
+            if code != 0 {
+                crate::printk!("run: {} exited with code {}\n", name, code);
             }
         }
-        Err(e) => {
-            crate::printk!("run: ELF load error: {:?}\n", e);
-        }
+        Err(e) => print_fs_error("run", name, e),
     }
 }
 
@@ -347,7 +301,7 @@ fn cmd_install(args: &str) {
     }
     let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 32768) };
     match ramfs::read_into(src, buf) {
-        Some((n, kind)) => {
+        Ok((n, kind)) => {
             let res = diskfs::write_file(dst_name, &buf[..n], kind);
             kmalloc::kfree(buf_ptr);
             match res {
@@ -355,9 +309,9 @@ fn cmd_install(args: &str) {
                 Err(e) => print_fs_error("install", dst, e),
             }
         }
-        None => {
+        Err(e) => {
             kmalloc::kfree(buf_ptr);
-            crate::printk!("install: {}: not found in ramfs\n", src);
+            print_fs_error("install", src, e);
         }
     }
 }
@@ -542,8 +496,23 @@ fn exec_cmd(line: &str) {
     }
 }
 
+/// Точка входа PID 1: пользовательская оболочка в Ring 3, при неудаче — ядерная.
+/// `exit` в ush завершает её и открывает ядерную оболочку для диагностики.
+pub fn run_init() -> ! {
+    crate::pr_info!("init[1]: starting ush (Ring 3); 'exit' drops to the kernel shell");
+    match crate::kernel::exec::spawn_program(&["ush.elf"]) {
+        Ok(pid) => {
+            let code = sched::wait_for(pid).unwrap_or(-1);
+            sched::reap_dead();
+            crate::printk!("init: ush exited (code={}), switching to the kernel shell\n", code);
+        }
+        Err(e) => crate::printk!("init: cannot start ush.elf: {}; using the kernel shell\n", e),
+    }
+    run_init_shell()
+}
+
 pub fn run_init_shell() -> ! {
-    crate::pr_info!("init[1]: starting Stage-1 kernel shell (TTY + RamFS)");
+    crate::pr_info!("init[1]: kernel shell (diagnostics): help for commands");
     let mut buf = [0u8; tty::LINE_MAX];
     let mut prompt_buf = [0u8; 32];
     let hb = crate::sysconf::HOSTNAME.as_bytes();

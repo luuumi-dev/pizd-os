@@ -253,7 +253,55 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     // SYS_EXIT(code)
                     let pid = sched::current_pid();
                     crate::printk!("[proc] PID {} exited (code={})\n", pid, tf.rdi as i64);
-                    sched::exit_current();
+                    sched::exit_current(tf.rdi as i64);
+                }
+                64 => {
+                    // SYS_SPAWN(path_ptr, path_len, args_ptr, args_len) -> pid
+                    let Some(path) = user_path(tf.rdi, tf.rsi) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let args = match user_buf(tf.rdx, tf.r10, false) {
+                        Some(bytes) => core::str::from_utf8(bytes).unwrap_or(""),
+                        None => "",
+                    };
+                    let mut argv: [&str; crate::kernel::exec::MAX_ARGV] =
+                        [""; crate::kernel::exec::MAX_ARGV];
+                    let argc = crate::kernel::exec::build_argv(path, args, &mut argv);
+                    tf.rax = match crate::kernel::exec::spawn_program(&argv[..argc]) {
+                        Ok(pid) => pid as u64,
+                        Err(e) => fs_errno(e),
+                    };
+                }
+                65 => {
+                    // SYS_WAITPID(pid) -> код выхода или -ECHILD
+                    let pid = tf.rdi as u32;
+                    tf.rax = match sched::wait_for(pid) {
+                        Some(code) => code as u64,
+                        None => (-10i64) as u64,
+                    };
+                    sched::reap_dead();
+                }
+                66 => {
+                    // SYS_LIST(buf, len) -> байты, имена через '\n'
+                    let Some(out) = user_buf(tf.rdi, tf.rsi, true) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let mut entries = [crate::fs::diskfs::Entry::empty(); 32];
+                    let n = crate::fs::diskfs::list(&mut entries);
+                    let mut written = 0usize;
+                    for e in entries.iter().take(n) {
+                        let name = e.name_str().as_bytes();
+                        if written + name.len() + 1 > out.len() {
+                            break;
+                        }
+                        out[written..written + name.len()].copy_from_slice(name);
+                        written += name.len();
+                        out[written] = b'\n';
+                        written += 1;
+                    }
+                    tf.rax = written as u64;
                 }
                 _ => tf.rax = (-38i64) as u64, // -ENOSYS
             }
@@ -266,7 +314,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     "[PROC FAULT] PID={} exception=#{} err=0x{:x} RIP=0x{:016x} CR2=0x{:016x} -> killed\n",
                     pid, v, tf.err_code, tf.rip, cr2
                 );
-                sched::exit_current();
+                sched::exit_current(-(v as i64));
             }
             crate::eprintk!(
                 "\n[KERNEL PANIC] CPU Exception #{} (err=0x{:x})\n  RIP=0x{:016x} RSP=0x{:016x} CR2=0x{:016x}\n  RAX=0x{:016x} RBX=0x{:016x} RCX=0x{:016x} RDX=0x{:016x}\nSystem halted.\n",

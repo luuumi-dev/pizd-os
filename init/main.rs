@@ -94,7 +94,7 @@ pub extern "C" fn start_kernel(mb_info_addr: u64) -> ! {
     }
 
     sched::init();
-    let _ = sched::spawn("init", shell::run_init_shell);
+    let _ = sched::spawn("init", shell::run_init);
     let _ = sched::spawn("kworker/0:0", kworker_loop);
     crate::pr_info!("kernel/sched: spawned PID 1 [init] and PID 2 [kworker/0:0]");
 

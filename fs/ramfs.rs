@@ -112,17 +112,21 @@ pub fn write_file(name: &str, data: &[u8], kind: FileKind) -> bool {
     ok
 }
 
-pub fn read_into(name: &str, out: &mut [u8]) -> Option<(usize, FileKind)> {
+/// Копирует файл целиком. Частичное чтение не допускается: усечённый ELF
+/// выглядел бы как «ошибка загрузки», поэтому размер проверяется явно.
+pub fn read_into(name: &str, out: &mut [u8]) -> Result<(usize, FileKind), &'static str> {
     let fs = RAMFS.lock();
-    let idx = fs.find_idx(name)?;
+    let idx = fs.find_idx(name).ok_or("not found")?;
     let f = &fs.files[idx];
-    let n = f.size.min(out.len());
-    if n > 0 && !f.data.is_null() {
+    if f.size > out.len() {
+        return Err("buffer too small for file");
+    }
+    if f.size > 0 && !f.data.is_null() {
         unsafe {
-            core::ptr::copy_nonoverlapping(f.data, out.as_mut_ptr(), n);
+            core::ptr::copy_nonoverlapping(f.data, out.as_mut_ptr(), f.size);
         }
     }
-    Some((n, f.kind))
+    Ok((f.size, f.kind))
 }
 
 pub fn remove_file(name: &str) -> bool {
@@ -171,4 +175,5 @@ pub fn seed() {
     write_file("hello.elf", include_bytes!("../build/hello.elf"), FileKind::Binary);
     write_file("ucat.elf", include_bytes!("../build/ucat.elf"), FileKind::Binary);
     write_file("uedit.elf", include_bytes!("../build/uedit.elf"), FileKind::Binary);
+    write_file("ush.elf", include_bytes!("../build/ush.elf"), FileKind::Binary);
 }

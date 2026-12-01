@@ -40,6 +40,7 @@ pub mod init {
 
 pub mod kernel {
     pub mod elf;
+    pub mod exec;
     pub mod printk;
     pub mod sched;
     pub mod sync;

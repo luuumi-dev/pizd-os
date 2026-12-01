@@ -26,6 +26,16 @@ fn restore_if(was_enabled: bool) {
     }
 }
 
+/// Возвращает true, если прерывания включены. Нужно блокирующим примитивам,
+/// которые обязаны сохранить состояние IF вызывающего.
+pub fn irqs_enabled() -> bool {
+    let rflags: u64;
+    unsafe {
+        core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(nomem));
+    }
+    (rflags & (1 << 9)) != 0
+}
+
 pub fn without_interrupts<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,

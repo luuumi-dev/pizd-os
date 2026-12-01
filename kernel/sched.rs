@@ -23,6 +23,8 @@ pub struct TaskStruct {
     pub kstack_base: *mut u8,
     pub kstack_top: u64,
     pub ticks: u64,
+    /// Код завершения, читается wait_for() до освобождения слота.
+    pub exit_code: i64,
 }
 
 unsafe impl Send for TaskStruct {}
@@ -38,6 +40,7 @@ impl TaskStruct {
             kstack_base: core::ptr::null_mut(),
             kstack_top: 0,
             ticks: 0,
+            exit_code: 0,
         }
     }
 }
@@ -112,6 +115,7 @@ pub fn init() {
         kstack_base: core::ptr::null_mut(),
         kstack_top: 0,
         ticks: 0,
+        exit_code: 0,
     };
     s.current = 0;
     s.enabled = true;
@@ -208,6 +212,7 @@ pub fn spawn(name: &'static str, entry: fn() -> !) -> Option<u32> {
                 kstack_base: stack_base,
                 kstack_top,
                 ticks: 0,
+                exit_code: 0,
             };
             Some(pid)
         } else {
@@ -276,6 +281,7 @@ pub fn spawn_user(
                 kstack_base: stack_base,
                 kstack_top,
                 ticks: 0,
+                exit_code: 0,
             };
             Some(pid)
         } else {
@@ -322,16 +328,49 @@ pub fn kill(pid: u32) -> bool {
     false
 }
 
+/// Блокируется до завершения задачи и возвращает её код выхода.
+/// Сохраняет состояние IF вызывающего: работает и из обработчика прерываний,
+/// и из обычной задачи.
+pub fn wait_for(pid: u32) -> Option<i64> {
+    let irq_was_on = crate::kernel::sync::irqs_enabled();
+    let code = loop {
+        let state = {
+            let s = SCHED.lock();
+            s.tasks
+                .iter()
+                .find(|t| t.pid == pid && t.state != TaskState::Unused)
+                .map(|t| (t.state, t.exit_code))
+        };
+        match state {
+            None => return None,
+            Some((TaskState::Dead, code)) => break code,
+            Some(_) => {}
+        }
+        unsafe {
+            io::sti();
+            io::hlt();
+            if !irq_was_on {
+                io::cli();
+            }
+        }
+    };
+    if irq_was_on {
+        unsafe { io::sti(); }
+    }
+    Some(code)
+}
+
 pub fn ticks_of(pid: u32) -> Option<u64> {
     let s = SCHED.lock();
     s.tasks.iter().find(|t| t.pid == pid).map(|t| t.ticks)
 }
 
-pub fn exit_current() -> ! {
+pub fn exit_current(code: i64) -> ! {
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let cur = s.current;
         s.tasks[cur].state = TaskState::Dead;
+        s.tasks[cur].exit_code = code;
     });
     // schedule() возвращает управление, если готовых задач нет. Завершающаяся
     // задача не должна уснуть с IF=0 навсегда, поэтому ждём прерывания с

@@ -13,6 +13,9 @@ pub const SYS_GETPID: u64 = 39;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_FREAD: u64 = 62;
 pub const SYS_FWRITE: u64 = 63;
+pub const SYS_SPAWN: u64 = 64;
+pub const SYS_WAITPID: u64 = 65;
+pub const SYS_LIST: u64 = 66;
 
 pub fn syscall4(num: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     let ret: i64;
@@ -83,6 +86,24 @@ pub unsafe fn arg(argc: u64, argv: *const *const u8, i: u64, out: &mut [u8]) -> 
     }
     out[..bytes.len()].copy_from_slice(bytes);
     Some(bytes.len())
+}
+
+pub fn spawn(path: &str, args: &str) -> i64 {
+    syscall4(
+        SYS_SPAWN,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        args.as_ptr() as u64,
+        args.len() as u64,
+    )
+}
+
+pub fn waitpid(pid: u64) -> i64 {
+    syscall3(SYS_WAITPID, pid, 0, 0)
+}
+
+pub fn list(buf: &mut [u8]) -> i64 {
+    syscall3(SYS_LIST, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }
 
 pub fn getpid() -> u64 {

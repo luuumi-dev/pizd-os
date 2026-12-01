@@ -14,7 +14,7 @@ pub fn disk_name(path: &str) -> Option<&str> {
 pub fn read(path: &str, buf: &mut [u8]) -> Result<(usize, FileKind), &'static str> {
     match disk_name(path) {
         Some(name) => diskfs::read_file(name, buf),
-        None => ramfs::read_into(path, buf).ok_or("not found"),
+        None => ramfs::read_into(path, buf),
     }
 }
 
