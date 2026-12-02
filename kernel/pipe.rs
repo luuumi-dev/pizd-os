@@ -90,6 +90,11 @@ pub fn read(id: u8, out: &mut [u8]) -> Result<usize, &'static str> {
             }
         }
         // Ожидание данных: прерывания нужны, иначе hlt не проснётся.
+        // Ожидающий сигнал (SIGKILL/SIGTERM) обязан разбудить syscall,
+        // иначе завершить заблокированный процесс нельзя.
+        if crate::kernel::sched::signal_pending() {
+            return Err("interrupted");
+        }
         unsafe {
             crate::arch::x86_64::io::sti();
             crate::arch::x86_64::io::hlt();
@@ -127,6 +132,9 @@ pub fn write(id: u8, data: &[u8]) -> Result<usize, &'static str> {
                 done += n;
                 continue;
             }
+        }
+        if crate::kernel::sched::signal_pending() {
+            return Err("interrupted");
         }
         unsafe {
             crate::arch::x86_64::io::sti();

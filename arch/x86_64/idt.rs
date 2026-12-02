@@ -129,6 +129,10 @@ fn fs_errno(e: &'static str) -> u64 {
         "already exists" => 17,              // EEXIST
         "permission denied" => 13,           // EACCES
         "read-only filesystem" => 30,        // EROFS
+        "read-only file" => 30,              // EROFS
+        "file too large for ramfs" => 27,    // EFBIG
+        "end of file" => 61,                 // ENODATA
+        "fb must be mapped at FB_VA" => 22,  // EINVAL
         _ => 5,
     };
     (-code) as u64
@@ -530,16 +534,6 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     // Менять режим и отображать LFB может только один процесс.
                     // Мёртвый владелец не блокирует следующий запуск.
                     let pid = sched::current_pid();
-                    if matches!(tf.rdi, abi::FB_MAP | abi::FB_INIT | abi::FB_RESTORE) {
-                        let cur = crate::drivers::fb::owner();
-                        if cur != 0 && !sched::pid_alive(cur) {
-                            crate::drivers::fb::set_owner(0);
-                        }
-                        if !crate::drivers::fb::claim(pid) {
-                            tf.rax = (-1i64) as u64; // -EPERM
-                            return;
-                        }
-                    }
                     match tf.rdi {
                         abi::FB_INFO => {
                             if tf.rdx < 16 {
@@ -563,12 +557,21 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                             }
                         }
                         abi::FB_MAP => {
+                            if crate::drivers::fb::owner() != pid {
+                                tf.rax = (-1i64) as u64; // -EPERM
+                                return;
+                            }
                             tf.rax = match crate::drivers::fb::map_user(tf.rsi) {
                                 Ok(()) => 0,
+                                Err("fb must be mapped at FB_VA") => (-22i64) as u64,
                                 Err(_) => (-12i64) as u64, // -ENOMEM
                             };
                         }
                         abi::FB_RESTORE => {
+                            if crate::drivers::fb::owner() != pid {
+                                tf.rax = (-1i64) as u64;
+                                return;
+                            }
                             crate::drivers::fb::restore_text();
                             crate::drivers::fb::set_owner(0);
                             crate::drivers::vga::redraw();
@@ -577,8 +580,22 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         abi::FB_INIT => {
                             let w = tf.rsi as u32;
                             let h = tf.rdx as u32;
+                            let cur = crate::drivers::fb::owner();
+                            if cur != 0 && cur != pid {
+                                if sched::pid_alive(cur) {
+                                    tf.rax = (-1i64) as u64; // -EPERM
+                                    return;
+                                }
+                                crate::drivers::fb::set_owner(0);
+                            }
+                            // Владельцем становимся только после успешной
+                            // смены режима: неудачный init не должен скводить
+                            // дисплей и блокировать настоящий рабочий стол.
                             tf.rax = match crate::drivers::fb::init(w, h) {
-                                Ok(_) => 0,
+                                Ok(_) => {
+                                    crate::drivers::fb::set_owner(pid);
+                                    0
+                                }
                                 Err(_) => (-19i64) as u64,
                             };
                         }
@@ -751,6 +768,22 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
+                abi::SYS_SPAWN_STDIO => {
+                    // SYS_SPAWN_STDIO(path, path_len, in_fd, out_fd)
+                    let Some(path) = user_path(tf.rdi, tf.rsi) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let argv = [path];
+                    tf.rax = match crate::kernel::exec::spawn_program_stdio(
+                        &argv,
+                        tf.rdx as u32,
+                        tf.r10 as u32,
+                    ) {
+                        Ok(pid) => pid as u64,
+                        Err(e) => fs_errno(e),
+                    };
+                }
                 abi::SYS_READLINE => {
                     // SYS_READLINE(fd, buf, len)
                     let len = tf.rdx as usize;
@@ -820,8 +853,15 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         tf.rax = (-1i64) as u64;
                         return;
                     }
-                    if caller != 0 && caller != pid && sched::parent_of(pid) != Some(caller) {
+                    if caller != 0
+                        && caller != pid
+                        && !sched::is_descendant(caller, pid)
+                    {
                         tf.rax = (-1i64) as u64;
+                        return;
+                    }
+                    if sig >= 32 {
+                        tf.rax = (-22i64) as u64; // -EINVAL
                         return;
                     }
                     tf.rax = if sched::send_signal(pid, sig) {
@@ -843,8 +883,9 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 abi::SYS_EXIT => {
                     // SYS_EXIT(code)
                     let pid = sched::current_pid();
-                    unsafe { crate::drivers::fb::force_restore_text(); }
-            crate::printk!("[proc] PID {} exited (code={})\n", pid, tf.rdi as i64);
+                    // Возврат текстового режима делает exit_current через
+                    // fb::on_process_exit и только для владельца дисплея.
+                    crate::printk!("[proc] PID {} exited (code={})\n", pid, tf.rdi as i64);
                     sched::exit_current(tf.rdi as i64);
                 }
                 abi::SYS_SPAWN => {
@@ -868,8 +909,11 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 abi::SYS_WAITPID => {
                     // SYS_WAITPID(pid) -> код выхода или -ECHILD
                     let pid = tf.rdi as u32;
-                    if pid == 0 || pid == sched::current_pid() {
-                        tf.rax = (-22i64) as u64; // -EINVAL: нельзя ждать себя
+                    let caller = sched::current_pid();
+                    // Ждать можно только своего ребёнка: иначе можно выбрать
+                    // цель глобального Ctrl+C (wait_for шлёт сигнал pid).
+                    if pid == 0 || pid == caller || sched::parent_of(pid) != Some(caller) {
+                        tf.rax = (-10i64) as u64; // -ECHILD
                         return;
                     }
                     tf.rax = match sched::wait_for(pid) {

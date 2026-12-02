@@ -55,12 +55,9 @@ pub fn set_owner(pid: u32) {
 /// Пытается стать владельцем дисплея. Возвращает false, если им уже владеет
 /// другой живой процесс.
 pub fn claim(pid: u32) -> bool {
-    let cur = OWNER.load(Ordering::Relaxed);
-    if cur == 0 || cur == pid {
-        OWNER.store(pid, Ordering::Relaxed);
-        true
-    } else {
-        false
+    match OWNER.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(cur) => cur == pid,
     }
 }
 

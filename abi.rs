@@ -154,6 +154,9 @@ pub const SYS_SYSINFO: u64 = 39;
 /// `readline(fd, buf, len) -> n`: строка до '\n' без него. Для канала читает
 /// по байту (pipe отдаёт сколько пришло), для консоли — штатный редактор.
 pub const SYS_READLINE: u64 = 40;
+/// `spawn_stdio(path, path_len, in_fd, out_fd) -> pid`: запуск с заданными
+/// stdin/stdout без клонирования адресного пространства родителя.
+pub const SYS_SPAWN_STDIO: u64 = 41;
 
 /// Раскладка буфера `SYS_SYSINFO`: u64-поля, все значения — настоящие.
 pub const SI_UPTIME_MS: usize = 0;
@@ -227,6 +230,7 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_FB, name: "fb", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SYSINFO, name: "sysinfo", argc: 2, implemented: true, reserved: false },
     SyscallSpec { num: SYS_READLINE, name: "readline", argc: 3, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_SPAWN_STDIO, name: "spawn_stdio", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SCREEN, name: "screen", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_READKEY, name: "readkey", argc: 0, implemented: true, reserved: false },
     SyscallSpec { num: SYS_PS, name: "ps", argc: 2, implemented: true, reserved: false },

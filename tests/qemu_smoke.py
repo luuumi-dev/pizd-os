@@ -724,6 +724,27 @@ def desktop_test():
             assert b'fb_info_len=-22' in out, out
             assert b'static=-' in out, out
             assert b'dup2=0' in out, out
+            # Вывод run-программы должен быть в сетке терминала, а не только
+            # на консоли: spawn наследует stdio родителя.
+            assert re.search(rb'text=[^\n]*screen=-22', out), out
+
+            # C1: завершение дочернего процесса не должно гасить VBE.
+            after = (Path(temp) / 'after_exit.ppm').resolve()
+            screendump(vm, after)
+            w2, h2, bright2, chrom2, dark2 = ppm_stats(after)
+            assert (w2, h2) == (1280, 800), (w2, h2)
+            assert bright2 > 1000, bright2
+            assert chrom2 == 0, chrom2
+
+            # H1: четыре терминала, закрыть один и открыть новый — каналы
+            # должны освобождаться, иначе pipe() упирается в MAX_PIPES.
+            vm.send('\x0e'); time.sleep(1.8)
+            vm.send('\x0e'); time.sleep(1.8)
+            vm.send('\x17'); time.sleep(1.2)
+            vm.send('\x0e'); time.sleep(1.8)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert out.count(b'win=terminal') == 4, out
 
             # Меню приложений.
             vm.send('\x91')

@@ -44,6 +44,17 @@ pub fn read_line(buf: &mut [u8]) -> i64 {
 
 /// Читает строку с fd 0 до '\n' (без него). В отличие от `read_line`, не
 /// считает частичное чтение из канала концом строки.
+/// Запуск с заданными stdin/stdout без fork: дескрипторы копируются ядром.
+pub fn spawn_stdio(path: &str, in_fd: u32, out_fd: u32) -> i64 {
+    syscall4(
+        SYS_SPAWN_STDIO,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        in_fd as u64,
+        out_fd as u64,
+    )
+}
+
 pub fn readline(buf: &mut [u8]) -> i64 {
     syscall3(SYS_READLINE, 0, buf.as_mut_ptr() as u64, buf.len() as u64)
 }

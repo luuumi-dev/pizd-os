@@ -376,6 +376,7 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
     if pid_opt.is_none() {
         kstack::free(stack_slot);
     } else if let Some(slot) = new_slot {
+        // Ядерные потоки получают консоль, а не stdio пользователя.
         crate::kernel::vfs::init_task(slot);
     }
     pid_opt
@@ -393,6 +394,8 @@ pub fn spawn_user(
     // Ребёнок наследует учётные данные родителя, а не становится root.
     let uid = current_uid();
     let gid = current_gid();
+    let parent_slot = current_slot();
+    let parent_user = parent != 0;
     let Some((stack_base, kstack_top, stack_slot)) = kstack::alloc() else {
         return None;
     };
@@ -460,7 +463,11 @@ pub fn spawn_user(
     if pid_opt.is_none() {
         kstack::free(stack_slot);
     } else if let Some(slot) = new_slot {
-        crate::kernel::vfs::init_task(slot);
+        if parent_user {
+            crate::kernel::vfs::init_task_from(parent_slot, slot);
+        } else {
+            crate::kernel::vfs::init_task(slot);
+        }
     }
     pid_opt
 }
@@ -712,6 +719,26 @@ pub fn idle_wakeups() -> u64 {
     IDLE_WAKEUPS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Является ли `pid` потомком `ancestor` (включая прямого ребёнка).
+pub fn is_descendant(ancestor: u32, pid: u32) -> bool {
+    let mut cur = pid;
+    for _ in 0..MAX_TASKS {
+        match parent_of(cur) {
+            Some(p) if p == ancestor => return true,
+            Some(p) if p != 0 => cur = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Есть ли у текущей задачи ожидающий сигнал. Блокирующиеся syscall'ы
+/// проверяют это, чтобы SIGKILL/SIGTERM прерывали hlt-ожидание.
+pub fn signal_pending() -> bool {
+    let s = SCHED.lock();
+    s.tasks[s.current].pending != 0
+}
+
 /// Родитель процесса, если он известен.
 pub fn parent_of(pid: u32) -> Option<u32> {
     let s = SCHED.lock();
@@ -753,6 +780,13 @@ pub fn store_path(bytes: &[u8]) -> Option<&'static str> {
         (buf.as_ptr(), bytes.len())
     };
     Some(unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) })
+}
+
+pub fn slot_of(pid: u32) -> Option<usize> {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .position(|t| t.pid == pid && !matches!(t.state, TaskState::Unused))
 }
 
 pub fn current_pid() -> u32 {

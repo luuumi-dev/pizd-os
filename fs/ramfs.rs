@@ -72,6 +72,9 @@ pub fn write_file(name: &str, data: &[u8], kind: FileKind) -> bool {
     if nb.is_empty() || nb.len() > MAX_NAME {
         return false;
     }
+    if data.len() > MAX_FILE_SIZE {
+        return false;
+    }
 
     // Allocate outside RAMFS lock to respect lock ordering (RAMFS -> HEAP would violate if reversed;
     // allocating first avoids holding RAMFS across kmalloc).
@@ -304,18 +307,20 @@ pub fn write_at(name: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
 }
 
 pub fn remove_file(name: &str) -> bool {
-    let old_ptr = {
+    let old = {
         let mut fs = RAMFS.lock();
         if let Some(idx) = fs.find_idx(name) {
             let p = fs.files[idx].data;
+            let is_static = fs.files[idx].is_static;
             fs.files[idx] = FileEntry::empty();
-            Some(p)
+            Some((p, is_static))
         } else {
             None
         }
     };
-    if let Some(p) = old_ptr {
-        if !p.is_null() {
+    if let Some((p, is_static)) = old {
+        // .rodata освобождать нельзя; kfree это и так отвергает, но лучше явно.
+        if !p.is_null() && !is_static {
             kfree(p);
         }
         true

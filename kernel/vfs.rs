@@ -173,6 +173,57 @@ impl Tables {
 static VFS: IrqSpinLock<Tables> = IrqSpinLock::new(Tables::new());
 
 /// Готовит таблицу дескрипторов для задачи: stdin/stdout/stderr — консоль.
+/// Инициализирует fd-таблицу ребёнка stdio родителя (0/1/2), не наследуя
+/// остальные дескрипторы. Если у родителя нет stdio (ядро), даёт консоль.
+pub fn init_task_from(parent: usize, child: usize) {
+    if parent >= MAX_TASKS || child >= MAX_TASKS {
+        return;
+    }
+    let mut t = VFS.lock();
+    t.fds[child] = [u16::MAX; MAX_FD];
+    let mut copied = false;
+    for fd in 0..3 {
+        let ofd = t.fds[parent][fd];
+        if ofd != u16::MAX {
+            t.fds[child][fd] = ofd;
+            if let Some(e) = t.ofds.get_mut(ofd as usize) {
+                e.refs += 1;
+            }
+            copied = true;
+        }
+    }
+    if !copied {
+        drop(t);
+        init_task(child);
+    }
+}
+
+/// Копирует дескриптор `old_fd` родителя в `new_fd` ребёнка (refcount++).
+pub fn copy_fd(
+    parent: usize,
+    child: usize,
+    old_fd: u32,
+    new_fd: u32,
+) -> Result<(), &'static str> {
+    if parent >= MAX_TASKS || child >= MAX_TASKS || old_fd as usize >= MAX_FD || new_fd as usize >= MAX_FD {
+        return Err("bad file descriptor");
+    }
+    let mut t = VFS.lock();
+    let ofd = t.fds[parent][old_fd as usize];
+    if ofd == u16::MAX {
+        return Err("bad file descriptor");
+    }
+    let prev = t.fds[child][new_fd as usize];
+    if prev != u16::MAX {
+        t.drop_ofd(prev as usize);
+    }
+    t.fds[child][new_fd as usize] = ofd;
+    if let Some(e) = t.ofds.get_mut(ofd as usize) {
+        e.refs += 1;
+    }
+    Ok(())
+}
+
 pub fn init_task(slot: usize) {
     if slot >= MAX_TASKS {
         return;
@@ -480,27 +531,49 @@ pub fn readline(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static 
                 None => Err("interrupted"),
             }
         }
-        Target::Pipe { id, write } => {
-            if write {
+        Target::Pipe { id, write: is_write } => {
+            if is_write {
                 return Err("bad file descriptor");
             }
             unsafe { crate::arch::x86_64::io::sti(); }
             let res = (|| -> Result<usize, &'static str> {
                 let mut n = 0usize;
                 while n < out.len() {
+                    if crate::kernel::sched::signal_pending() {
+                        return Err("interrupted");
+                    }
                     let mut b = [0u8; 1];
                     let r = crate::kernel::pipe::read(id, &mut b)?;
                     if r == 0 {
+                        // EOF отличается от пустой строки: оболочка должна
+                        // завершиться, а не печатать приглашение вечно.
+                        if n == 0 {
+                            return Err("end of file");
+                        }
                         break;
                     }
-                    if b[0] == b'\n' {
-                        break;
+                    match b[0] {
+                        b'\n' => break,
+                        b'\r' => continue,
+                        0x03 => {
+                            let _ = write(slot, 1, b"^C\n");
+                            return Err("interrupted");
+                        }
+                        0x08 | 0x7F => {
+                            if n > 0 {
+                                n -= 1;
+                                let _ = write(slot, 1, b"\x08 \x08");
+                            }
+                        }
+                        c if (0x20..0x7F).contains(&c) => {
+                            out[n] = c;
+                            n += 1;
+                            // Эхо в stdout: канал не имеет tty-эха, иначе
+                            // ввод в терминале был бы невидимым.
+                            let _ = write(slot, 1, &[c]);
+                        }
+                        _ => {}
                     }
-                    if b[0] == b'\r' {
-                        continue;
-                    }
-                    out[n] = b[0];
-                    n += 1;
                 }
                 Ok(n)
             })();

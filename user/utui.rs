@@ -531,6 +531,9 @@ struct Desktop {
     toast: [u8; 80],
     toast_len: usize,
     toast_until: u64,
+    /// PID детей, которых нужно собрать не блокируя UI.
+    reap: [u32; MAX_SESS * 2],
+    reap_len: usize,
 }
 
 static mut DESKTOP: Desktop = Desktop {
@@ -569,6 +572,8 @@ static mut DESKTOP: Desktop = Desktop {
     toast: [0; 80],
     toast_len: 0,
     toast_until: 0,
+    reap: [0; MAX_SESS * 2],
+    reap_len: 0,
 };
 
 static mut CANVAS: Canvas = Canvas::new(core::ptr::null_mut(), 0, 0, 0);
@@ -614,8 +619,37 @@ impl<'a> Ui<'a> {
         }
     }
 
+    fn schedule_reap(&mut self, pid: u32) {
+        if pid == 0 || self.d.reap_len >= self.d.reap.len() {
+            return;
+        }
+        if !self.d.reap[..self.d.reap_len].contains(&pid) {
+            self.d.reap[self.d.reap_len] = pid;
+            self.d.reap_len += 1;
+        }
+    }
+
+    /// Собирает только уже мёртвых детей: kill(pid, 0) — проверка
+    /// существования, поэтому waitpid не блокирует цикл событий.
+    fn reap_children(&mut self) {
+        let mut i = 0;
+        while i < self.d.reap_len {
+            let pid = self.d.reap[i];
+            if kill(pid as u64, 0) != 0 {
+                let _ = waitpid(pid as u64);
+                self.d.reap[i] = self.d.reap[self.d.reap_len - 1];
+                self.d.reap_len -= 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn toast(&mut self, text: &str) {
-        let n = text.len().min(self.d.toast.len());
+        let mut n = text.len().min(self.d.toast.len());
+        while n > 0 && !text.is_char_boundary(n) {
+            n -= 1;
+        }
         self.d.toast[..n].copy_from_slice(&text.as_bytes()[..n]);
         self.d.toast_len = n;
         self.d.toast_until = time_ms() + 3500;
@@ -1717,18 +1751,9 @@ impl<'a> Ui<'a> {
             self.toast("Не удалось создать канал для терминала");
             return None;
         }
-        let pid = fork();
-        if pid == 0 {
-            dup2(in_r as u64, 0);
-            dup2(out_w as u64, 1);
-            dup2(out_w as u64, 2);
-            close(in_w as u64);
-            close(out_r as u64);
-            close(in_r as u64);
-            close(out_w as u64);
-            execve("/bin/ush.elf", "");
-            exit(1);
-        }
+        // Запуск без fork: ядро копирует только stdin/stdout, а не всё
+        // адресное пространство рабочего стола и не все его дескрипторы.
+        let pid = spawn_stdio("/bin/ush.elf", in_r as u32, out_w as u32);
         close(in_r as u64);
         close(out_w as u64);
         if pid < 0 {
@@ -1770,21 +1795,23 @@ impl<'a> Ui<'a> {
         if slot >= MAX_SESS || !self.d.sessions[slot].used {
             return;
         }
-        let s = &mut self.d.sessions[slot];
-        if s.write_fd >= 0 {
-            close(s.write_fd as u64);
-        }
-        if s.read_fd >= 0 {
-            close(s.read_fd as u64);
-        }
-        if s.pid != 0 {
-            // Окно закрывается осознанно: SIGKILL гарантирует завершение и
-            // waitpid собирает зомби, не оставляя слот задачи занятым.
-            let pid = s.pid;
+        let pid = {
+            let s = &mut self.d.sessions[slot];
+            if s.write_fd >= 0 {
+                close(s.write_fd as u64);
+            }
+            if s.read_fd >= 0 {
+                close(s.read_fd as u64);
+            }
+            s.pid
+        };
+        if pid != 0 {
+            // SIGKILL разбудит ребёнка, даже если он в hlt внутри syscall
+            // (pipe/readline проверяют signal_pending). UI не ждёт waitpid.
             let _ = kill(pid as u64, SIGKILL as u64);
-            let _ = waitpid(pid as u64);
+            self.schedule_reap(pid);
         }
-        *s = Session::empty();
+        self.d.sessions[slot] = Session::empty();
     }
 
     fn drain(&mut self, slot: usize) {
@@ -1804,18 +1831,24 @@ impl<'a> Ui<'a> {
             }
             let n = read(fd as u64, &mut buf);
             if n <= 0 {
-                // EOF: дочерний процесс закрыл вывод (обычно завершился).
-                // Закрываем fd и собираем зомби, иначе слот задачи и ~1 МиБ
-                // адресного пространства остаются занятыми навсегда.
+                // EOF: ребёнок закрыл вывод. Закрываем fd, но не блокируем
+                // цикл на waitpid: живого ребёнка соберёт reap_children.
                 self.d.sessions[slot].alive = false;
-                let s = &mut self.d.sessions[slot];
-                if s.read_fd >= 0 {
-                    close(s.read_fd as u64);
-                    s.read_fd = -1;
-                }
-                if s.pid != 0 {
-                    let _ = waitpid(s.pid as u64);
-                    s.pid = 0;
+                let pid = {
+                    let s = &mut self.d.sessions[slot];
+                    if s.read_fd >= 0 {
+                        close(s.read_fd as u64);
+                        s.read_fd = -1;
+                    }
+                    s.pid
+                };
+                if pid != 0 {
+                    if kill(pid as u64, 0) != 0 {
+                        let _ = waitpid(pid as u64);
+                        self.d.sessions[slot].pid = 0;
+                    } else {
+                        self.schedule_reap(pid);
+                    }
                 }
                 break;
             }
@@ -2093,6 +2126,10 @@ impl<'a> Ui<'a> {
                         b[0] = 0x08;
                         1
                     }
+                    0x03 => {
+                        b[0] = 0x03;
+                        1
+                    }
                     KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT => {
                         b[0] = key;
                         1
@@ -2354,6 +2391,8 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                 }
             }
         }
+        // Собираем уже завершённых детей, не блокируя цикл событий.
+        ui.reap_children();
 
         // Часы обновляются раз в секунду; при простое — только верхняя панель.
         let secs = (time_ms() / 1000) as u32;

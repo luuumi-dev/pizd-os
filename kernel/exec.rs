@@ -77,6 +77,31 @@ pub fn spawn_program(argv: &[&str]) -> Result<u32, &'static str> {
     }
 }
 
+/// Запускает программу со заданными stdin/stdout, не клонируя адресное
+/// пространство родителя. Так открывается терминал: дескрипторы каналов
+/// копируются в ребёнка, остальные fd не наследуются.
+pub fn spawn_program_stdio(
+    argv: &[&str],
+    in_fd: u32,
+    out_fd: u32,
+) -> Result<u32, &'static str> {
+    let parent_slot = crate::kernel::sched::current_slot();
+    let pid = spawn_program(argv)?;
+    let Some(child_slot) = crate::kernel::sched::slot_of(pid) else {
+        let _ = crate::kernel::sched::kill(pid);
+        return Err("scheduler full");
+    };
+    let res = crate::kernel::vfs::copy_fd(parent_slot, child_slot, in_fd, 0)
+        .and_then(|()| crate::kernel::vfs::copy_fd(parent_slot, child_slot, out_fd, 1))
+        .and_then(|()| crate::kernel::vfs::copy_fd(parent_slot, child_slot, out_fd, 2));
+    if res.is_err() {
+        // Ребёнок уже создан; снимаем его сразу, а не оставляем с консолью.
+        let _ = crate::kernel::sched::kill(pid);
+        return res.map(|()| pid);
+    }
+    Ok(pid)
+}
+
 /// Разбирает строку аргументов в `argv` фиксированного размера.
 /// Возвращает количество элементов.
 pub fn build_argv<'a>(name: &'a str, args: &'a str, argv: &mut [&'a str; MAX_ARGV]) -> usize {

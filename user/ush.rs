@@ -120,6 +120,11 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
     loop {
         print("ush$ ");
         let n = readline(&mut line);
+        if n == -61 {
+            // EOF канала: терминал закрыт, оболочке больше нечего читать.
+            print("\n");
+            exit(0);
+        }
         if n < 0 {
             // Ctrl+C отменяет текущую строку, но не завершает оболочку.
             print("\n");

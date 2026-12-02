@@ -513,9 +513,9 @@ impl<'a> Font<'a> {
                     }
                 }
             }
-            pen += g.advance;
+            pen = pen.saturating_add(g.advance);
         }
-        pen - x
+        pen.saturating_sub(x)
     }
 
     pub fn draw_right(&self, cv: &Canvas, right: i32, y: i32, text: &str, color: u32) -> i32 {
