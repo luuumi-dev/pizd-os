@@ -35,8 +35,8 @@
 | Файлы | `mkdir`, `unlink`, `list`, `fread`, `fwrite`, `chmod` |
 | Права | `getuid`, `getgid`, `setuid`, `setgid` |
 | Сеть | `socket`, `connect`, `send`, `recv`, `resolve` |
-| Экран/ввод | `screen`, `readkey`, `poll`, `pipe`, `dup2`, `time_ms` |
-| Графика | `fb` (INFO/MAP/INIT/RESTORE), `sysinfo` (реальные счётчики) |
+| Экран/ввод | `screen`, `readkey`, `poll`, `pipe`, `dup2`, `time_ms`, `readline` |
+| Графика | `fb` (INFO/MAP/INIT/RESTORE, только владелец дисплея), `sysinfo` (реальные счётчики) |
 | Диагностика | `ps` |
 
 Все указатели проверяются `is_user_range_mapped` с учётом прав на запись; длина
