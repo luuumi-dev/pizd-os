@@ -29,6 +29,8 @@ test: | $(BUILD)
 	./$(BUILD)/block_tests
 	rustc --edition 2021 --test tests/diskfs_logic.rs -o $(BUILD)/diskfs_tests
 	./$(BUILD)/diskfs_tests
+	rustc --edition 2021 --test tests/diskfs_journal.rs -o $(BUILD)/diskfs_journal_tests
+	./$(BUILD)/diskfs_journal_tests --test-threads=1
 	rustc --edition 2021 --test tests/abi_table.rs -o $(BUILD)/abi_tests
 	./$(BUILD)/abi_tests
 	rustc --edition 2021 --test tests/mount_logic.rs -o $(BUILD)/mount_tests

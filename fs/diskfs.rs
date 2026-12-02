@@ -22,14 +22,21 @@ pub const BLOCK_SIZE: usize = 4096;
 const SECTOR_SIZE: usize = 512;
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR_SIZE) as u64;
 
-const MAGIC: [u8; 8] = *b"RUSTFS03";
-const VERSION: u32 = 3;
+const MAGIC: [u8; 8] = *b"RUSTFS04";
+const VERSION: u32 = 4;
 const INODE_COUNT: u32 = 64;
 const INODE_SIZE: usize = 128;
 const TABLE_BYTES: usize = INODE_COUNT as usize * INODE_SIZE;
 const TABLE_BLOCK: u64 = 1;
 const TABLE_BLOCKS: u64 = (TABLE_BYTES / BLOCK_SIZE) as u64;
-const DATA_START: u64 = TABLE_BLOCK + TABLE_BLOCKS;
+const JOURNAL_BLOCK: u64 = TABLE_BLOCK + TABLE_BLOCKS;
+const JOURNAL_DATA_START: u64 = JOURNAL_BLOCK + 1;
+const JOURNAL_BLOCKS: u64 = 1 + TABLE_BLOCKS;
+const DATA_START: u64 = JOURNAL_BLOCK + JOURNAL_BLOCKS;
+
+const JNL_MAGIC: [u8; 4] = *b"JNL1";
+const JNL_CLEAN: u32 = 0;
+const JNL_COMMITTED: u32 = 1;
 const ROOT_INODE: u32 = 0;
 const DIRECT_BLOCKS: usize = 16;
 /// Один косвенный блок: 4 КиБ / 4 байта указателя.
@@ -134,6 +141,7 @@ pub struct Info {
 struct DiskFsState {
     mounted: bool,
     total_blocks: u64,
+    journal_seq: u64,
     /// Таблица inode в памяти актуальна. Без этого флага каждый вызов
     /// перечитывал два блока с диска, хотя меняется таблица редко.
     table_valid: bool,
@@ -148,6 +156,7 @@ impl DiskFsState {
         Self {
             mounted: false,
             total_blocks: 0,
+            journal_seq: 0,
             table_valid: false,
             table: [0; TABLE_BYTES],
             blk: [0; BLOCK_SIZE],
@@ -241,13 +250,90 @@ impl DiskFsState {
         Ok(())
     }
 
+    fn write_journal_header(&mut self, state: u32, seq: u64, sum: u32) -> Result<(), &'static str> {
+        self.blk.fill(0);
+        self.blk[..4].copy_from_slice(&JNL_MAGIC);
+        put_u32(&mut self.blk, 4, state);
+        put_u64(&mut self.blk, 8, seq);
+        put_u32(&mut self.blk, 16, TABLE_BLOCKS as u32);
+        put_u32(&mut self.blk, 20, sum);
+        self.write_block(JOURNAL_BLOCK)?;
+        virtio_blk::flush()
+    }
+
     fn store_table(&mut self) -> Result<(), &'static str> {
+        let next_seq = self.journal_seq + 1;
+        // 1. Stage inode table blocks into journal payload slots
+        for block in 0..TABLE_BLOCKS {
+            let base = block as usize * BLOCK_SIZE;
+            self.blk.copy_from_slice(&self.table[base..base + BLOCK_SIZE]);
+            self.write_block(JOURNAL_DATA_START + block)?;
+        }
+        virtio_blk::flush()?;
+
+        // 2. Commit journal header with checksum over header[0..20] + table payload
+        let mut hdr = [0u8; 20];
+        hdr[..4].copy_from_slice(&JNL_MAGIC);
+        put_u32(&mut hdr, 4, JNL_COMMITTED);
+        put_u64(&mut hdr, 8, next_seq);
+        put_u32(&mut hdr, 16, TABLE_BLOCKS as u32);
+        let sum = journal_checksum(&hdr, &self.table);
+        self.write_journal_header(JNL_COMMITTED, next_seq, sum)?;
+
+        // 3. Checkpoint to home inode table blocks
         for block in 0..TABLE_BLOCKS {
             let base = block as usize * BLOCK_SIZE;
             self.blk.copy_from_slice(&self.table[base..base + BLOCK_SIZE]);
             self.write_block(TABLE_BLOCK + block)?;
         }
+        virtio_blk::flush()?;
+
+        // 4. Mark journal clean
+        self.write_journal_header(JNL_CLEAN, next_seq, 0)?;
+        self.journal_seq = next_seq;
         Ok(())
+    }
+
+    fn replay_journal(&mut self) -> Result<bool, &'static str> {
+        self.read_block(JOURNAL_BLOCK)?;
+        if self.blk[..4] != JNL_MAGIC {
+            return Ok(false);
+        }
+        let state = le_u32(&self.blk, 4);
+        let seq = le_u64(&self.blk, 8);
+        let count = le_u32(&self.blk, 16);
+        let expected_sum = le_u32(&self.blk, 20);
+        if state != JNL_COMMITTED || count != TABLE_BLOCKS as u32 {
+            return Ok(false);
+        }
+
+        let mut hdr = [0u8; 20];
+        hdr.copy_from_slice(&self.blk[..20]);
+
+        for block in 0..TABLE_BLOCKS {
+            self.read_block(JOURNAL_DATA_START + block)?;
+            let base = block as usize * BLOCK_SIZE;
+            self.table[base..base + BLOCK_SIZE].copy_from_slice(&self.blk);
+        }
+
+        let actual_sum = journal_checksum(&hdr, &self.table);
+        let replayed = if actual_sum == expected_sum {
+            for block in 0..TABLE_BLOCKS {
+                let base = block as usize * BLOCK_SIZE;
+                self.blk.copy_from_slice(&self.table[base..base + BLOCK_SIZE]);
+                self.write_block(TABLE_BLOCK + block)?;
+            }
+            virtio_blk::flush()?;
+            self.table_valid = true;
+            self.journal_seq = seq;
+            true
+        } else {
+            self.table_valid = false;
+            false
+        };
+
+        self.write_journal_header(JNL_CLEAN, seq, 0)?;
+        Ok(replayed)
     }
 
     fn used_bitmap(
@@ -462,6 +548,15 @@ fn checksum(bytes: &[u8]) -> u32 {
     sum
 }
 
+fn journal_checksum(hdr: &[u8], payload: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in hdr.iter().chain(payload.iter()) {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 /// Нормализует путь: без ведущего '/', без пустых компонентов.
 pub fn normalize(path: &str) -> Option<&str> {
     let trimmed = path.trim_matches('/');
@@ -502,6 +597,8 @@ pub fn format() -> Result<Info, &'static str> {
     put_u32(&mut fs.blk, SB_CHECKSUM, sum);
     fs.write_block(0)?;
 
+    fs.journal_seq = 0;
+    fs.write_journal_header(JNL_CLEAN, 0, 0)?;
     fs.table.fill(0);
     fs.table_valid = true;
     fs.store_table()?;
@@ -559,6 +656,10 @@ pub fn mount() -> Result<Info, &'static str> {
         return Err("RUSTFS superblock checksum mismatch");
     }
 
+    fs.table_valid = false;
+    if fs.replay_journal()? {
+        crate::pr_info!("diskfs: replayed committed WAL journal transaction");
+    }
     fs.load_table()?;
     if fs.inode(ROOT_INODE)[I_USED] == 0 || fs.inode(ROOT_INODE)[I_KIND] != KIND_DIR {
         return Err("corrupt RUSTFS root directory");
@@ -1147,7 +1248,7 @@ mod tests {
         assert!(ENTRIES_PER_BLOCK * ENTRY_SIZE <= BLOCK_SIZE);
         assert_eq!(ENTRY_SIZE, 40);
         assert_eq!(TABLE_BYTES % BLOCK_SIZE, 0);
-        assert_eq!(DATA_START, TABLE_BLOCK + TABLE_BLOCKS);
+        assert_eq!(DATA_START, TABLE_BLOCK + TABLE_BLOCKS + JOURNAL_BLOCKS);
     }
 
     #[test]
