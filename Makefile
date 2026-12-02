@@ -90,7 +90,8 @@ run: all
 	qemu-system-x86_64 -kernel $(BUILD)/os.elf -nographic -m 64M
 
 run-gui: all
-	qemu-system-x86_64 -kernel $(BUILD)/os.elf -serial stdio -m 64M
+	@echo "QEMU GUI: click inside the window to grab PS/2 mouse (Ctrl+Alt+G to release)"
+	qemu-system-x86_64 -kernel $(BUILD)/os.elf -serial stdio -m 128M -vga std
 
 clean:
 	rm -rf $(BUILD)

@@ -1198,10 +1198,29 @@ impl<'a> Ui<'a> {
             f.draw(self.cv, r.x + 16, r.y + 11, t, if focused { C_STRONG } else { C_SECONDARY });
         }
         self.cv.dot(r.x + 10, r.y + 17, 3, if focused { C_STRONG } else { C_QUIET });
-        for (off, label) in [(96, "−"), (64, if win.restore.is_some() { "▣" } else { "□" }), (32, "×")] {
-            self.cv.fill(Rect::new(r.x + r.w - off, r.y + 2, 30, 30), C_SURFACE);
-            self.mono_text(r.x + r.w - off + 9, r.y + 10, label, C_TEXT);
+        // Crisp pixel icons for minimize, maximize/restore, and close (no missing Unicode glyphs).
+        let bx0 = r.x + r.w - 96;
+        let by = r.y + 2;
+        for off in [96, 64, 32] {
+            self.cv.fill(Rect::new(r.x + r.w - off, by, 30, 30), C_SURFACE);
         }
+        // Minimize: horizontal bar
+        self.cv.hline(bx0 + 10, bx0 + 21, by + 20, C_TEXT);
+        self.cv.hline(bx0 + 10, bx0 + 21, by + 21, C_TEXT);
+        // Maximize / Restore: box (or double box)
+        let bx1 = r.x + r.w - 64;
+        if win.restore.is_some() {
+            self.cv.rect(Rect::new(bx1 + 11, by + 9, 10, 10), C_SECONDARY);
+            self.cv.fill(Rect::new(bx1 + 8, by + 12, 10, 10), C_SURFACE);
+            self.cv.rect(Rect::new(bx1 + 8, by + 12, 10, 10), C_TEXT);
+        } else {
+            self.cv.rect(Rect::new(bx1 + 9, by + 10, 12, 11), C_TEXT);
+            self.cv.hline(bx1 + 9, bx1 + 21, by + 11, C_TEXT);
+        }
+        // Close: X
+        let bx2 = r.x + r.w - 32;
+        self.cv.line(bx2 + 10, by + 10, bx2 + 20, by + 20, C_TEXT);
+        self.cv.line(bx2 + 20, by + 10, bx2 + 10, by + 20, C_TEXT);
         self.cv.line(r.x+r.w-14,r.y+r.h-5,r.x+r.w-5,r.y+r.h-14,C_MUTED);
 
         let content = Rect::new(r.x + 1, r.y + 35, r.w - 2, r.h - 36);
