@@ -238,6 +238,11 @@ def filesystem_test():
             assert b'0 files' in vm.command('df')
             assert b'saved /mnt/note (16 bytes)' in vm.write_file('/mnt/note', ['hello from disk'])
             assert b'hello from disk' in vm.command('cat /mnt/note')
+            assert b'copied /mnt/note -> /mnt/note2' in vm.command('cp /mnt/note /mnt/note2')
+            out = vm.command('stat /mnt/note2')
+            assert b'file' in out and b'mode 644' in out, out
+            assert b'hello from disk' in vm.command('cat /mnt/note2')
+            assert b'removed /mnt/note2' in vm.command('rm /mnt/note2')
             assert b'installed hello.elf -> /mnt/hello.elf' in vm.command('install hello.elf /mnt/hello.elf')
             out = vm.command('ls /mnt')
             assert b'note' in out and b'hello.elf' in out, out
@@ -434,6 +439,12 @@ def filesystem_test():
             assert b'line-01' in out and b'line-15' in out, out
             assert out.count(b'line-') == 15, out
 
+            out = vm.command('echo hello-from-ush')
+            assert b'hello-from-ush' in out, out
+            out = vm.command('touch t.txt')
+            assert b'touched /mnt/t.txt' in out, out
+            out = vm.command('ls /mnt')
+            assert b't.txt' in out, out
             # Права: root читает всё, non-root — только разрешённое.
             out = vm.command('id')
             assert b'uid=0' in out, out
