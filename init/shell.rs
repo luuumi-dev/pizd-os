@@ -621,6 +621,52 @@ fn cmd_install(args: &str) {
     }
 }
 
+fn cmd_cp(args: &str) {
+    let mut it = args.split_whitespace();
+    let (Some(src), Some(dst)) = (it.next(), it.next()) else {
+        crate::printk!("usage: cp <src> <dst>\n");
+        return;
+    };
+    let cap = crate::kernel::exec::EXEC_MAX;
+    let ptr = kmalloc::kmalloc(cap);
+    if ptr.is_null() {
+        crate::printk!("cp: out of heap\n");
+        return;
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(ptr, cap) };
+    let res = match crate::fs::path::read(src, buf) {
+        Ok((n, kind)) => crate::fs::path::write(dst, &buf[..n], kind).map(|()| n),
+        Err(e) => Err(e),
+    };
+    kmalloc::kfree(ptr);
+    match res {
+        Ok(n) => crate::printk!("copied {} -> {} ({} bytes)\n", src, dst, n),
+        Err(e) => print_fs_error("cp", src, e),
+    }
+}
+
+fn cmd_stat(path: &str) {
+    match crate::fs::path::stat(path) {
+        Ok(st) => {
+            let kind = match st.kind {
+                crate::fs::path::Kind::File => "file",
+                crate::fs::path::Kind::Dir => "dir ",
+                crate::fs::path::Kind::Device => "dev ",
+            };
+            crate::printk!(
+                "{}  {}  {} B  mode {:o}  uid {} gid {}\n",
+                kind,
+                path,
+                st.size,
+                st.mode,
+                st.uid,
+                st.gid
+            );
+        }
+        Err(e) => print_fs_error("stat", path, e),
+    }
+}
+
 fn cmd_preempt() {
     use crate::arch::x86_64::io::hlt;
     use crate::mm::{pmm, vmm};
@@ -684,7 +730,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, stackcheck, heapcheck, screendump, ping <a.b.c.d>, dns <name>, http <host> [path], run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, gfx, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, stackcheck, heapcheck, screendump, ping <a.b.c.d>, dns <name>, http <host> [path], run <elf> [args], install <src> /mnt/<dst>, cp <src> <dst>, stat <path>, mkfs [--force], mount, df, gfx, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -739,6 +785,10 @@ fn exec_cmd(line: &str) {
         }
     } else if let Some(args) = cmd.strip_prefix("install ") {
         cmd_install(args.trim());
+    } else if let Some(args) = cmd.strip_prefix("cp ") {
+        cmd_cp(args.trim());
+    } else if let Some(path) = cmd.strip_prefix("stat ") {
+        cmd_stat(path.trim());
     } else if cmd == "ls" {
         cmd_ls("");
     } else if let Some(path) = cmd.strip_prefix("ls ") {
