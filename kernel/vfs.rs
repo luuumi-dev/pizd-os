@@ -553,7 +553,12 @@ pub fn readline(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static 
                         break;
                     }
                     match b[0] {
-                        b'\n' => break,
+                        b'\n' => {
+                            // Перевод строки после Enter: иначе команда и её
+                            // вывод склеиваются в терминале.
+                            let _ = write(slot, 1, b"\n");
+                            break;
+                        }
                         b'\r' => continue,
                         0x03 => {
                             let _ = write(slot, 1, b"^C\n");

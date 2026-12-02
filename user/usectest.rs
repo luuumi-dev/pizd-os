@@ -48,6 +48,9 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
     let r6 = syscall3(SYS_FB, FB_INFO, tmp.as_mut_ptr() as u64, 8);
     kv("fb_info_len=", r6);
 
+    // Ждать init нельзя: иначе wait_for выбрал бы его целью Ctrl+C.
+    kv("wait1=", waitpid(1));
+
     // Статический ресурс нельзя перезаписать через open+write.
     let fd = open("/bin/mono13.fnt", O_WRONLY);
     if fd >= 0 {

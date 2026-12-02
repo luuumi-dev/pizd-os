@@ -724,6 +724,7 @@ def desktop_test():
             assert b'fb_info_len=-22' in out, out
             assert b'static=-' in out, out
             assert b'dup2=0' in out, out
+            assert b'wait1=-10' in out, out
             # Вывод run-программы должен быть в сетке терминала, а не только
             # на консоли: spawn наследует stdio родителя.
             assert re.search(rb'text=[^\n]*screen=-22', out), out
@@ -742,6 +743,12 @@ def desktop_test():
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
             assert b'terminated by signal 2' in out, out
+
+            # Backspace: ls + два забоя + pwd должны дать pwd, а не мусор.
+            vm.send('ls\x08\x08pwd\n'); time.sleep(1.0)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert re.search(rb'pwd[^\n]*\|[^\n]*/mnt', out), out
 
             # H1: четыре терминала, закрыть один и открыть новый — каналы
             # должны освобождаться, иначе pipe() упирается в MAX_PIPES.
