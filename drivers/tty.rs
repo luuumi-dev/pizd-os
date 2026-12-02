@@ -225,6 +225,31 @@ pub fn read_line<'a>(prompt: &str, out: &'a mut [u8; LINE_MAX]) -> Option<&'a st
                     redraw_line(prompt, out, len, cursor);
                 }
             }
+            0x15 => {
+                // Ctrl+U: очистить строку.
+                len = 0;
+                cursor = 0;
+                redraw_line(prompt, out, len, cursor);
+            }
+            0x17 => {
+                // Ctrl+W: удалить слово перед курсором.
+                if cursor > 0 {
+                    let mut start = cursor;
+                    while start > 0 && out[start - 1] == b' ' {
+                        start -= 1;
+                    }
+                    while start > 0 && out[start - 1] != b' ' {
+                        start -= 1;
+                    }
+                    let removed = cursor - start;
+                    for i in cursor..len {
+                        out[i - removed] = out[i];
+                    }
+                    len -= removed;
+                    cursor = start;
+                    redraw_line(prompt, out, len, cursor);
+                }
+            }
             0x08 | 0x7F => {
                 if cursor > 0 {
                     for i in cursor..len {
