@@ -121,6 +121,9 @@ try:
     send(b'\x93'); pump(0.8)
     send(b'hello from the pixel editor\n'); pump(1.5)
     shot('08_editor.ppm')
+    # Ctrl+S without a file name fails and shows a notification surface.
+    send(b'\x13'); pump(1.0)
+    shot('08c_editor_toast.ppm')
     pump(1.5)
     shot('08b_editor.ppm')
 
