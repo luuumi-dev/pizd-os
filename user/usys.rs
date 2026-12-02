@@ -452,3 +452,8 @@ pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
     }
     n
 }
+
+/// Nonblocking pointer input: 1 event, 0 empty, or negative errno.
+pub fn mouse_read(event: &mut MouseEvent) -> i64 {
+    syscall3(SYS_MOUSE, event as *mut MouseEvent as u64, core::mem::size_of::<MouseEvent>() as u64, 0)
+}

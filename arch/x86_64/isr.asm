@@ -44,6 +44,7 @@ ISR_ERR   21
 ; Hardware IRQs (remapped to 32..47)
 ISR_NOERR 32    ; PIT timer (IRQ0)
 ISR_NOERR 33    ; PS/2 keyboard (IRQ1)
+ISR_NOERR 44    ; PS/2 mouse (IRQ12)
 
 ; Syscall vector 0x80 (128)
 ISR_NOERR 128

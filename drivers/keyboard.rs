@@ -72,6 +72,8 @@ static SCANCODE_SHIFT: [u8; 58] = [
 ];
 
 pub fn handle_irq() {
+    let status = unsafe { inb(0x64) };
+    if status & 1 == 0 || status & 0x20 != 0 { return; }
     let sc = unsafe { inb(0x60) };
     let mut kbd = KBD.lock();
 

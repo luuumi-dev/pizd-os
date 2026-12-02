@@ -74,6 +74,7 @@ pub struct Canvas {
     pub h: i32,
     pub pitch_px: i32,
     pub scratch: [u32; MAX_DIM],
+    pub clip: Rect,
 }
 
 impl Canvas {
@@ -84,12 +85,13 @@ impl Canvas {
             h,
             pitch_px,
             scratch: [0; MAX_DIM],
+            clip: Rect::new(0,0,w,h),
         }
     }
 
     #[inline(always)]
     pub fn in_bounds(&self, x: i32, y: i32) -> bool {
-        x >= 0 && y >= 0 && x < self.w && y < self.h
+        x >= 0 && y >= 0 && x < self.w && y < self.h && self.clip.contains(x,y)
     }
 
     #[inline(always)]
@@ -126,10 +128,10 @@ impl Canvas {
     }
 
     pub fn fill(&self, r: Rect, c: u32) {
-        let x0 = r.x.max(0);
-        let y0 = r.y.max(0);
-        let x1 = (r.x + r.w).min(self.w);
-        let y1 = (r.y + r.h).min(self.h);
+        let x0 = r.x.max(0).max(self.clip.x);
+        let y0 = r.y.max(0).max(self.clip.y);
+        let x1 = (r.x + r.w).min(self.w).min(self.clip.x+self.clip.w);
+        let y1 = (r.y + r.h).min(self.h).min(self.clip.y+self.clip.h);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -142,10 +144,10 @@ impl Canvas {
     }
 
     pub fn fill_alpha(&self, r: Rect, c: u32, alpha: u32) {
-        let x0 = r.x.max(0);
-        let y0 = r.y.max(0);
-        let x1 = (r.x + r.w).min(self.w);
-        let y1 = (r.y + r.h).min(self.h);
+        let x0 = r.x.max(0).max(self.clip.x);
+        let y0 = r.y.max(0).max(self.clip.y);
+        let x1 = (r.x + r.w).min(self.w).min(self.clip.x+self.clip.w);
+        let y1 = (r.y + r.h).min(self.h).min(self.clip.y+self.clip.h);
         if x0 >= x1 || y0 >= y1 || alpha == 0 {
             return;
         }
@@ -174,11 +176,11 @@ impl Canvas {
     }
 
     pub fn hline(&self, x0: i32, x1: i32, y: i32, c: u32) {
-        if y < 0 || y >= self.h {
+        if y < 0 || y >= self.h || y < self.clip.y || y >= self.clip.y+self.clip.h {
             return;
         }
-        let a = x0.min(x1).max(0);
-        let b = x0.max(x1).min(self.w - 1);
+        let a = x0.min(x1).max(0).max(self.clip.x);
+        let b = x0.max(x1).min(self.w - 1).min(self.clip.x+self.clip.w-1);
         let row = unsafe { self.fb.add((y * self.pitch_px) as usize) };
         for x in a..=b {
             unsafe { row.add(x as usize).write_volatile(c) };
@@ -298,10 +300,10 @@ impl Canvas {
     /// Стоимость O(пикселей), а не O(пикселей·радиус), поэтому акрил не
     /// превращает кадр в секундную паузу.
     pub fn blur_rect(&mut self, r: Rect, radius: i32) {
-        let x0 = r.x.max(0);
-        let y0 = r.y.max(0);
-        let x1 = (r.x + r.w).min(self.w);
-        let y1 = (r.y + r.h).min(self.h);
+        let x0 = r.x.max(0).max(self.clip.x);
+        let y0 = r.y.max(0).max(self.clip.y);
+        let x1 = (r.x + r.w).min(self.w).min(self.clip.x+self.clip.w);
+        let y1 = (r.y + r.h).min(self.h).min(self.clip.y+self.clip.h);
         if x0 >= x1 || y0 >= y1 || radius <= 0 {
             return;
         }

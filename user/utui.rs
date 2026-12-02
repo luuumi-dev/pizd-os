@@ -12,6 +12,7 @@
 #![no_main]
 
 mod gfx;
+mod desktop_geom;
 mod uobj;
 mod usys;
 
@@ -97,6 +98,7 @@ struct Window {
     z: u8,
     session: usize,
     minimized: bool,
+    restore: Option<Rect>,
     title: [u8; 32],
     title_len: usize,
 }
@@ -110,6 +112,7 @@ impl Window {
             z: 0,
             session: 0,
             minimized: false,
+            restore: None,
             title: [0; 32],
             title_len: 0,
         }
@@ -505,6 +508,18 @@ struct Desktop {
     sessions: [Session; MAX_SESS],
     focus: usize,
     next_z: u8,
+    pointer_x: i32,
+    pointer_y: i32,
+    pointer_buttons: u32,
+    pointer_saved: [u32; 18 * 26],
+    pointer_drawn: bool,
+    drag_win: usize,
+    drag_edges: u8,
+    drag_x: i32,
+    drag_y: i32,
+    drag_rect: Rect,
+    last_click: u64,
+    last_click_win: usize,
     view: View,
     launcher: bool,
     launcher_sel: usize,
@@ -546,7 +561,19 @@ static mut DESKTOP: Desktop = Desktop {
     ],
     focus: MAX_WIN,
     next_z: 1,
-    view: View::Hub,
+    pointer_x: 640,
+    pointer_y: 400,
+    pointer_buttons: 0,
+    pointer_saved: [0; 18 * 26],
+    pointer_drawn: false,
+    drag_win: MAX_WIN,
+    drag_edges: 0,
+    drag_x: 0,
+    drag_y: 0,
+    drag_rect: Rect::new(0,0,0,0),
+    last_click: 0,
+    last_click_win: MAX_WIN,
+    view: View::Desktop,
     launcher: false,
     launcher_sel: 0,
     launcher_query: [0; 24],
@@ -585,6 +612,197 @@ struct Ui<'a> {
 }
 
 impl<'a> Ui<'a> {
+    fn pointer_hide(&mut self) {
+        if !self.d.pointer_drawn { return; }
+        for y in 0..26 { for x in 0..18 {
+            self.cv.put(self.d.pointer_x + x, self.d.pointer_y + y, self.d.pointer_saved[(y*18+x) as usize]);
+        } }
+        self.d.pointer_drawn = false;
+    }
+
+    fn pointer_show(&mut self) {
+        if self.d.pointer_drawn { return; }
+        for y in 0..26 { for x in 0..18 {
+            self.d.pointer_saved[(y*18+x) as usize] = self.cv.get(self.d.pointer_x+x, self.d.pointer_y+y);
+        } }
+        // Black outline remains visible against both the moon and dark windows.
+        for y in 0..23 { for x in 0..16 {
+            let shape = if y < 17 { x <= y*3/4 } else { (5..=9).contains(&x) && y < 23 };
+            if shape {
+                let border = x == 0 || (y < 17 && x >= y*3/4-1) || y == 22 || (y>=17 && (x==5 || x==9));
+                self.cv.put(self.d.pointer_x+x, self.d.pointer_y+y, if border { 0 } else { C_STRONG });
+            }
+        } }
+        self.d.pointer_drawn = true;
+    }
+
+    fn draw_taskbar(&mut self) {
+        self.cv.fill(Rect::new(0, H-42, W, 42), C_BASE);
+        self.cv.hline(0,W,H-42,C_QUIET);
+        let mut slot = 0;
+        for i in 0..MAX_WIN {
+            let win = self.d.windows[i];
+            if !win.used { continue; }
+            let r = Rect::new(12+slot*154,H-36,148,30);
+            self.cv.fill(r, if self.d.focus==i && !win.minimized && self.d.view==View::Desktop { C_HOVER } else { C_SURFACE });
+            self.mono_text(r.x+10,r.y+9,win.kind.title(),if win.minimized { C_MUTED } else { C_TEXT });
+            if !win.minimized { self.cv.hline(r.x+8,r.x+r.w-8,H-4,C_CONTROL); }
+            slot += 1;
+        }
+    }
+
+    fn maximize(&mut self, i: usize) {
+        let w = &mut self.d.windows[i];
+        if let Some(r) = w.restore.take() { w.r = clamp_rect(r); }
+        else { w.restore = Some(w.r); w.r = desktop_geom::WORK; }
+    }
+
+    fn on_mouse(&mut self, dx: i32, dy: i32, buttons: u32) -> bool {
+        self.d.pointer_x = self.d.pointer_x.saturating_add(dx).clamp(0,W-1);
+        self.d.pointer_y = self.d.pointer_y.saturating_add(dy).clamp(0,H-1);
+        let x = self.d.pointer_x;
+        let y = self.d.pointer_y;
+        let press = buttons & 1 != 0 && self.d.pointer_buttons & 1 == 0;
+        self.d.pointer_buttons = buttons;
+        if buttons & 1 == 0 { self.d.drag_win = MAX_WIN; }
+        if self.d.drag_win < MAX_WIN && buttons & 1 != 0 {
+            let i = self.d.drag_win;
+            let r = self.d.drag_rect;
+            let dx = x - self.d.drag_x;
+            let dy = y - self.d.drag_y;
+            self.d.windows[i].r = if self.d.drag_edges == 0 {
+                clamp_rect(Rect::new(r.x+dx,r.y+dy,r.w,r.h))
+            } else { desktop_geom::resize(r,self.d.drag_edges,dx,dy) };
+            return dx != 0 || dy != 0;
+        }
+        if !press { return false; }
+        if self.d.prompt != 0 {
+            let px = (W-460)/2;
+            let py = (H-190)/2;
+            if (py+112..py+146).contains(&y) {
+                if (px+16..px+148).contains(&x) { self.on_key(b'y'); }
+                else if (px+160..px+300).contains(&x) { self.on_key(b'n'); }
+                else if (px+312..px+444).contains(&x) { self.on_key(0x1b); }
+            }
+            return true;
+        }
+        if self.d.launcher {
+            let filter = self.launcher_filter();
+            let mut row = 0;
+            for k in 0..LAUNCH_ITEMS.len() {
+                if !filter[k] { continue; }
+                if Rect::new(394,213+row*34,492,30).contains(x,y) {
+                    self.d.launcher = false;
+                    self.launcher_action(k);
+                    return true;
+                }
+                row += 1;
+            }
+            if !Rect::new(380,120,520,380).contains(x,y) { self.d.launcher=false; }
+            return true;
+        }
+        if y < TOPBAR {
+            if x < 152 { self.d.launcher=true; self.d.launcher_len=0; }
+            else if x < 238 { self.d.view=View::Hub; }
+            else if x < 334 { self.launcher_action(2); }
+            else if x < 458 { self.launcher_action(1); }
+            return true;
+        }
+        if y >= H-42 {
+            let mut slot = 0;
+            for i in 0..MAX_WIN {
+                if !self.d.windows[i].used { continue; }
+                if Rect::new(12+slot*154,H-36,148,30).contains(x,y) {
+                    if self.d.focus==i && !self.d.windows[i].minimized && self.d.view==View::Desktop {
+                        self.d.windows[i].minimized=true; self.focus_next();
+                    } else { self.d.windows[i].minimized=false; self.d.view=View::Desktop; self.raise(i); }
+                    return true;
+                }
+                slot += 1;
+            }
+            return false;
+        }
+        if self.d.view==View::Hub {
+            if Rect::new(W-360,64,150,34).contains(x,y) { self.launcher_action(2); }
+            else if Rect::new(W-196,64,160,34).contains(x,y) { self.launcher_action(5); }
+            return true;
+        }
+        let hit = (0..MAX_WIN).filter(|i| self.d.windows[*i].used && !self.d.windows[*i].minimized && self.d.windows[*i].r.contains(x,y)).max_by_key(|i| self.d.windows[*i].z);
+        let Some(i) = hit else { self.d.focus=MAX_WIN; return true; };
+        self.raise(i);
+        let r = self.d.windows[i].r;
+        let now = time_ms();
+        let double = self.d.last_click_win==i && now.saturating_sub(self.d.last_click)<400 && (x-self.d.drag_x).abs()<5 && (y-self.d.drag_y).abs()<5;
+        self.d.last_click = now;
+        self.d.last_click_win = i;
+        self.d.drag_x = x;
+        self.d.drag_y = y;
+        if y < r.y+34 && x >= r.x+r.w-96 {
+            if x >= r.x+r.w-32 { self.close_window(i); }
+            else if x >= r.x+r.w-64 { self.maximize(i); }
+            else { self.d.windows[i].minimized=true; self.focus_next(); }
+            return true;
+        }
+        let edges = if self.d.windows[i].restore.is_none() {
+            (if x<r.x+6 {1} else {0}) | (if x>=r.x+r.w-8 {2} else {0}) |
+            (if y<r.y+5 {4} else {0}) | (if y>=r.y+r.h-8 {8} else {0})
+        } else { 0 };
+        if edges!=0 || y < r.y+34 {
+            if double && y<r.y+34 { self.maximize(i); }
+            else if self.d.windows[i].restore.is_none() {
+                self.d.drag_win=i; self.d.drag_edges=edges; self.d.drag_rect=r;
+            }
+            return true;
+        }
+        let c = Rect::new(r.x+1,r.y+35,r.w-2,r.h-36);
+        let (cw,lh) = self.cell_metrics();
+        match self.d.windows[i].kind {
+            Kind::Files => {
+                if y>=c.y+c.h-28 { if x<c.x+180 { self.files_enter(); } else { self.d.files.refresh(); } }
+                else if y >= c.y+40 && y < c.y+c.h-28 {
+                    let rows = ((c.h-68)/lh).max(1) as usize;
+                    let first = self.d.files.sel.saturating_add(1).saturating_sub(rows);
+                    let idx = first+((y-c.y-40)/lh) as usize;
+                    if idx<self.d.files.count {
+                        let selected = self.d.files.sel==idx;
+                        self.d.files.sel=idx;
+                        if double && selected { self.files_enter(); }
+                    }
+                }
+            }
+            Kind::Editor => {
+                if y >= c.y+38 && y < c.y+c.h-28 {
+                    let rows = ((c.h-66)/lh).max(1) as usize;
+                    let (crow,_) = self.d.editor.row_col();
+                    let first = crow.saturating_add(1).saturating_sub(rows);
+                    let row = first+((y-c.y-38)/lh) as usize;
+                    let gutter = self.mono().map(|f| f.width("0000")+12).unwrap_or(44);
+                    let col = ((x-c.x-12-gutter).max(0)/cw) as usize;
+                    let mut pos=0;
+                    for _ in 0..row {
+                        while pos<self.d.editor.len && self.d.editor.buf[pos]!=b'\n' { pos+=1; }
+                        if pos<self.d.editor.len { pos+=1; }
+                    }
+                    let (_,end)=self.d.editor.line_bounds(pos);
+                    self.d.editor.cursor=(pos+col).min(end);
+                } else if y>=c.y+c.h-28 { self.on_key(0x13); }
+            }
+            Kind::Procs => {
+                if y >= c.y+14 && y<c.y+c.h-28 {
+                    let rows=((c.h-42)/lh).max(1) as usize;
+                    let first=self.d.procs.sel.saturating_add(1).saturating_sub(rows);
+                    self.d.procs.sel=(first+((y-c.y-14)/lh) as usize).min(self.d.procs.count().saturating_sub(1));
+                }
+            }
+            Kind::Settings => {
+                if Rect::new(c.x+16,c.y+44,270,34).contains(x,y) { self.on_key(b't'); }
+                if Rect::new(c.x+16,c.y+88,270,34).contains(x,y) { self.on_key(b'm'); }
+            }
+            _ => {}
+        }
+        true
+    }
+
     // --- мелкие помощники -------------------------------------------------
     fn mono(&self) -> Option<&Font<'static>> {
         self.fonts.mono.as_ref()
@@ -666,7 +884,7 @@ impl<'a> Ui<'a> {
         let tw = self.mono().map(|f| f.width(text)).unwrap_or(120);
         let w = (tw + 32).min(460);
         let h = 40;
-        let r = Rect::new(W - w - 24, H - h - 24, w, h);
+        let r = Rect::new(W - w - 24, H - h - 56, w, h);
         if self.d.transparency {
             self.cv.blur_rect(r, 10);
             self.cv.fill_alpha(r, C_SURFACE, 240);
@@ -703,27 +921,21 @@ impl<'a> Ui<'a> {
             }
             y += 24;
         }
-        // Очень тихий круг как намёк на объект, не мешая окнам.
-        self.cv.circle_outline(W - 260, H - 220, 170, 0x00151515);
+        if self.d.object_loaded {
+            let data = unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(OBJ_BUF) as *const u8, uobj::BYTES) };
+            uobj::draw(self.cv, 630, 100, data);
+        } else { dithered_object(self.cv, 930, 400, 300); }
+        if let Some(f) = self.display() { f.draw(self.cv, 50, 100, "pizd", C_GHOST); }
+        self.mono_text(54, 185, "МОНОХРОМНАЯ РАБОЧАЯ СТАНЦИЯ", C_MUTED);
     }
 
     fn draw_topbar(&mut self) {
         self.cv.fill(Rect::new(0, 0, W, TOPBAR), C_BASE);
         self.cv.hline(0, W, TOPBAR - 1, C_QUIET);
-        self.text(24, 13, "pizd", C_STRONG);
-        if let Some(f) = self.sans() {
-            let w = f.width("pizd");
-            self.mono_text(24 + w + 10, 15, "OS", C_MUTED);
-        }
-        if self.d.status_len > 0 {
-            let mut b = [0u8; 96];
-            let n = self.d.status_len.min(96);
-            b[..n].copy_from_slice(&self.d.status[..n]);
-            self.mono_text(120, 15, core::str::from_utf8(&b[..n]).unwrap_or(""), C_SECONDARY);
-        } else {
-            self.mono_text(120, 15, "F1 ХАБ   F2 МЕНЮ   F3 ФАЙЛЫ", C_SECONDARY);
-        }
-
+        self.action_button(8, 5, 144, "ПРИЛОЖЕНИЯ");
+        self.mono_text(174, 15, "ХАБ", C_SECONDARY);
+        self.mono_text(248, 15, "ФАЙЛЫ", C_SECONDARY);
+        self.mono_text(344, 15, "ТЕРМИНАЛ", C_SECONDARY);
         // Правые индикаторы: реальные значения.
         let info = sysinfo();
         let mut buf = [0u8; 96];
@@ -856,8 +1068,9 @@ impl<'a> Ui<'a> {
         if i >= MAX_WIN || !self.d.windows[i].used {
             return;
         }
-        self.d.windows[i].z = self.d.next_z;
-        self.d.next_z = self.d.next_z.wrapping_add(1).max(1);
+        let order = desktop_geom::raised_order(self.d.windows.map(|w| w.z),self.d.windows.map(|w| w.used),i);
+        for j in 0..MAX_WIN { self.d.windows[j].z=order[j]; }
+        self.d.next_z = 1 + self.d.windows.iter().filter(|w| w.used).count() as u8;
         self.d.focus = i;
     }
 
@@ -884,8 +1097,7 @@ impl<'a> Ui<'a> {
                 w.session = MAX_SESS;
                 w.set_title(kind.title());
                 self.d.windows[i] = w;
-                self.d.next_z = self.d.next_z.wrapping_add(1).max(1);
-                self.d.focus = i;
+                self.raise(i);
                 return i;
             }
         }
@@ -924,7 +1136,7 @@ impl<'a> Ui<'a> {
         for step in 0..MAX_WIN {
             let i = (start + step) % MAX_WIN;
             if self.d.windows[i].used && !self.d.windows[i].minimized {
-                self.d.focus = i;
+                self.raise(i);
                 return;
             }
         }
@@ -985,16 +1197,18 @@ impl<'a> Ui<'a> {
         if let Some(f) = self.mono() {
             f.draw(self.cv, r.x + 16, r.y + 11, t, if focused { C_STRONG } else { C_SECONDARY });
         }
-        // Индикатор фокуса и закрытие.
         self.cv.dot(r.x + 10, r.y + 17, 3, if focused { C_STRONG } else { C_QUIET });
-        if let Some(f) = self.mono() {
-            f.draw_right(self.cv, r.x + r.w - 14, r.y + 11, "×", C_MUTED);
+        for (off, label) in [(96, "−"), (64, if win.restore.is_some() { "▣" } else { "□" }), (32, "×")] {
+            self.cv.fill(Rect::new(r.x + r.w - off, r.y + 2, 30, 30), C_SURFACE);
+            self.mono_text(r.x + r.w - off + 9, r.y + 10, label, C_TEXT);
         }
+        self.cv.line(r.x+r.w-14,r.y+r.h-5,r.x+r.w-5,r.y+r.h-14,C_MUTED);
 
         let content = Rect::new(r.x + 1, r.y + 35, r.w - 2, r.h - 36);
         if content.w <= 0 || content.h <= 0 {
             return;
         }
+        self.cv.clip = content;
         match win.kind {
             Kind::Terminal => self.draw_terminal(win.session, content, focused),
             Kind::Files => self.draw_files(content, focused),
@@ -1003,6 +1217,7 @@ impl<'a> Ui<'a> {
             Kind::Settings => self.draw_settings(content),
             Kind::Help => self.draw_help(content),
         }
+        self.cv.clip = Rect::new(0,0,W,H);
         let dt = time_ms().saturating_sub(tw);
         match win.kind {
             Kind::Terminal => self.d.metrics.t_term += dt,
@@ -1022,16 +1237,17 @@ impl<'a> Ui<'a> {
         if cw <= 0 || lh <= 0 {
             return;
         }
-        let cols = (c.w / cw) as usize;
-        let rows = (c.h / lh) as usize;
+        let cols = ((c.w - 20).max(0) / cw) as usize;
+        let rows = (c.h.max(0) / lh) as usize;
         let cols = cols.min(TERM_COLS);
         let rows = rows.min(TERM_ROWS);
         let Some(f) = self.mono() else { return };
         let s = &self.d.sessions[slot];
+        let first = s.cy.saturating_add(1).saturating_sub(rows);
         for row in 0..rows {
             let y = c.y + row as i32 * lh;
             for col in 0..cols {
-                let b = s.grid[row * TERM_COLS + col];
+                let b = s.grid[(first + row).min(TERM_ROWS-1) * TERM_COLS + col];
                 if b > b' ' && b < 0x7F {
                     f.draw(self.cv, c.x + 10 + col as i32 * cw, y, unsafe {
                         core::str::from_utf8_unchecked(core::slice::from_ref(&b))
@@ -1040,7 +1256,7 @@ impl<'a> Ui<'a> {
             }
         }
         if focused && s.alive {
-            let cy = c.y + (s.cy.min(rows.saturating_sub(1))) as i32 * lh;
+            let cy = c.y + (s.cy.saturating_sub(first).min(rows.saturating_sub(1))) as i32 * lh;
             let cx = c.x + 10 + (s.cx.min(cols.saturating_sub(1))) as i32 * cw;
             self.cv.fill(Rect::new(cx, cy + 2, cw, lh - 4), C_TEXT);
         }
@@ -1065,7 +1281,7 @@ impl<'a> Ui<'a> {
         if self.d.files.count == 0 {
             self.text(c.x + 16, c.y + 48, "Каталог пуст.", C_MUTED);
         }
-        let rows = ((c.h - 40) / lh).max(1) as usize;
+        let rows = ((c.h - 68) / lh).max(1) as usize;
         let first = if self.d.files.sel >= rows {
             self.d.files.sel + 1 - rows
         } else {
@@ -1092,7 +1308,7 @@ impl<'a> Ui<'a> {
         self.mono_text(
             c.x + 12,
             c.y + c.h - 22,
-            "Enter открыть  r обновить  Backspace вверх",
+            "ОТКРЫТЬ (Enter)     ОБНОВИТЬ (r)",
             C_MUTED,
         );
     }
@@ -1113,7 +1329,7 @@ impl<'a> Ui<'a> {
         let (cw, lh) = self.cell_metrics();
         let gutter = self.mono().map(|f| f.width("0000") + 12).unwrap_or(44);
         let text_x = c.x + 12 + gutter;
-        let rows = ((c.h - 40) / lh).max(1) as usize;
+        let rows = ((c.h - 66) / lh).max(1) as usize;
         let (crow, ccol) = self.d.editor.row_col();
         let first = if crow >= rows { crow + 1 - rows } else { 0 };
         let total_lines = self.d.editor.buf[..self.d.editor.len]
@@ -1179,7 +1395,7 @@ impl<'a> Ui<'a> {
 
     fn draw_procs(&mut self, c: Rect, _focused: bool) {
         let (_, lh) = self.cell_metrics();
-        let rows = ((c.h - 30) / lh).max(1) as usize;
+        let rows = ((c.h - 42) / lh).max(1) as usize;
         let first = if self.d.procs.sel >= rows {
             self.d.procs.sel + 1 - rows
         } else {
@@ -1205,35 +1421,11 @@ impl<'a> Ui<'a> {
     }
 
     fn draw_settings(&mut self, c: Rect) {
-        let lines = [
-            "Тема — в system.toml:",
-            "  desktop.theme_text / background",
-            "  desktop.theme_bar_text / background",
-            "  desktop.theme_accent",
-            "  desktop.startup_terminals",
-            "  desktop.autostart",
-            "",
-            "Сеансовые переключатели (не пишутся в конфиг):",
-            "  t — прозрачность и размытие",
-            "  m — уменьшить движение",
-            "",
-            "Состояние окон и буферов живёт только",
-            "в этом процессе и не сохраняется.",
-        ];
-        let mut y = c.y + 12;
-        for s in lines.iter() {
-            self.text(c.x + 16, y, s, if s.starts_with("  ") { C_SECONDARY } else { C_TEXT });
-            y += 22;
-        }
-        let alpha = if self.d.transparency { "вкл" } else { "выкл" };
-        let motion = if self.d.reduced_motion { "меньше" } else { "обычное" };
-        let mut b = [0u8; 64];
-        let mut n = 0usize;
-        push_str(&mut b, &mut n, "Прозрачность: ");
-        push_str(&mut b, &mut n, alpha);
-        push_str(&mut b, &mut n, "   Движение: ");
-        push_str(&mut b, &mut n, motion);
-        self.mono_text(c.x + 16, c.y + c.h - 22, core::str::from_utf8(&b[..n]).unwrap_or(""), C_MUTED);
+        self.text(c.x+16,c.y+12,"Монохромный рабочий стол",C_TEXT);
+        self.action_button(c.x+16,c.y+44,270,if self.d.transparency { "АКРИЛ: ВКЛЮЧЁН" } else { "АКРИЛ: ВЫКЛЮЧЕН" });
+        self.action_button(c.x+16,c.y+88,270,if self.d.reduced_motion { "ДВИЖЕНИЕ: УМЕНЬШЕНО" } else { "ДВИЖЕНИЕ: ОБЫЧНОЕ" });
+        self.mono_text(c.x+16,c.y+140,"Параметры сеанса; t / m переключить",C_MUTED);
+        self.mono_text(c.x+16,c.y+166,"Постоянные настройки: system.toml",C_MUTED);
     }
 
     fn draw_help(&mut self, c: Rect) {
@@ -1320,7 +1512,7 @@ impl<'a> Ui<'a> {
 
     fn draw_prompt(&mut self) {
         let w = 460;
-        let h = 150;
+        let h = 190;
         let x = (W - w) / 2;
         let y = (H - h) / 2;
         let r = Rect::new(x, y, w, h);
@@ -1333,7 +1525,9 @@ impl<'a> Ui<'a> {
         self.cv.round_rect(r, 6, C_CONTROL);
         self.text(x + 24, y + 22, "Несохранённый документ", C_STRONG);
         self.text(x + 24, y + 56, "Сохранить изменения перед закрытием?", C_SECONDARY);
-        self.mono_text(x + 24, y + 96, "y сохранить   n отменить   Esc назад", C_MUTED);
+        self.action_button(x + 16, y + 112, 132, "СОХРАНИТЬ");
+        self.action_button(x + 160, y + 112, 140, "НЕ СОХРАНЯТЬ");
+        self.action_button(x + 312, y + 112, 132, "НАЗАД");
     }
 
     fn draw_metrics(&mut self) {
@@ -1375,6 +1569,7 @@ impl<'a> Ui<'a> {
 
     // --- общий кадр -------------------------------------------------------
     fn draw(&mut self, full: bool) {
+        self.pointer_hide();
         self.d.metrics.t_term = 0;
         self.d.metrics.t_files = 0;
         self.d.metrics.t_editor = 0;
@@ -1401,6 +1596,7 @@ impl<'a> Ui<'a> {
             self.d.status_len = 0;
         }
         self.draw_topbar();
+        self.draw_taskbar();
         self.d.metrics.t_bg = t1.saturating_sub(t0);
         self.d.metrics.t_win = t2.saturating_sub(t1);
         self.d.metrics.t_bar = time_ms().saturating_sub(t2);
@@ -1416,6 +1612,7 @@ impl<'a> Ui<'a> {
         if self.d.toast_len > 0 && time_ms() < self.d.toast_until {
             self.draw_toast();
         }
+        self.pointer_show();
         self.d.metrics.frames += 1;
         if full {
             self.d.metrics.full += 1;
@@ -1427,13 +1624,19 @@ impl<'a> Ui<'a> {
     /// Текстовый снимок состояния в последовательный порт. Нужен автотестам:
     /// экран теперь пиксельный, и читать его как VGA-текст нельзя.
     fn dump(&self) {
-        let mut b = [0u8; 1400];
+        let mut b = [0u8; 3000];
         let mut n = 0usize;
         push_str(&mut b, &mut n, "view=");
         push_str(&mut b, &mut n, if self.d.view == View::Hub { "hub" } else { "desktop" });
         push_str(&mut b, &mut n, "\n");
         push_str(&mut b, &mut n, "focus=");
         push_num(&mut b, &mut n, if self.d.focus < MAX_WIN { self.d.focus as i64 } else { -1 });
+        push_str(&mut b, &mut n, "\npointer_x=");
+        push_num(&mut b, &mut n, self.d.pointer_x as i64);
+        push_str(&mut b, &mut n, "\npointer_y=");
+        push_num(&mut b, &mut n, self.d.pointer_y as i64);
+        push_str(&mut b, &mut n, "\npointer_buttons=");
+        push_num(&mut b, &mut n, self.d.pointer_buttons as i64);
         push_str(&mut b, &mut n, "\nlauncher=");
         push_num(&mut b, &mut n, if self.d.launcher { 1 } else { 0 });
         push_str(&mut b, &mut n, "\nmetrics_shown=");
@@ -1460,6 +1663,9 @@ impl<'a> Ui<'a> {
             if w.kind == Kind::Terminal {
                 push_str(&mut b, &mut n, ":sess=");
                 push_num(&mut b, &mut n, w.session as i64 + 1);
+            }
+            for (name,value) in [(":id=",i as i64),(":x=",w.r.x as i64),(":y=",w.r.y as i64),(":w=",w.r.w as i64),(":h=",w.r.h as i64),(":max=",w.restore.is_some() as i64),(":z=",w.z as i64)] {
+                push_str(&mut b,&mut n,name); push_num(&mut b,&mut n,value);
             }
             push_str(&mut b, &mut n, ":min=");
             push_num(&mut b, &mut n, if w.minimized { 1 } else { 0 });
@@ -1566,13 +1772,7 @@ impl<'a> Ui<'a> {
     }
 }
 
-fn clamp_rect(r: Rect) -> Rect {
-    let w = r.w.min(W - 40).max(200);
-    let h = r.h.min(H - TOPBAR - 40).max(120);
-    let x = r.x.max(12).min(W - w - 12);
-    let y = r.y.max(TOPBAR + 12).min(H - h - 12);
-    Rect::new(x, y, w, h)
-}
+fn clamp_rect(r: Rect) -> Rect { desktop_geom::clamp(r) }
 
 // --- утилиты строк --------------------------------------------------------
 
@@ -1876,6 +2076,7 @@ impl<'a> Ui<'a> {
 
 impl<'a> Ui<'a> {
     fn files_enter(&mut self) {
+        if self.d.editor.dirty { self.toast("Сохраните или закройте изменённый документ"); return; }
         if self.d.files.count == 0 {
             return;
         }
@@ -1951,6 +2152,12 @@ impl<'a> Ui<'a> {
             return;
         }
         if key == 0x11 {
+            if self.d.editor.dirty {
+                self.d.view=View::Desktop;
+                self.open_window(Kind::Editor,Rect::new(520,120,620,520));
+                self.toast("Сохраните или закройте документ перед выходом");
+                return;
+            }
             fb_restore();
             exit(0);
         }
@@ -1981,25 +2188,26 @@ impl<'a> Ui<'a> {
         }
 
         if self.d.launcher {
+            let filtered = self.launcher_filter();
             match key {
                 KEY_UP => {
-                    if self.d.launcher_sel > 0 {
-                        self.d.launcher_sel -= 1;
+                    if let Some(i) = (0..self.d.launcher_sel).rev().find(|i| filtered[*i]) {
+                        self.d.launcher_sel=i;
                     }
                 }
                 KEY_DOWN => {
-                    if self.d.launcher_sel + 1 < 7 {
-                        self.d.launcher_sel += 1;
+                    if let Some(i) = (self.d.launcher_sel+1..LAUNCH_ITEMS.len()).find(|i| filtered[*i]) {
+                        self.d.launcher_sel=i;
                     }
                 }
                 0x08 | 0x7F => {
-                    if self.d.launcher_len > 0 {
-                        self.d.launcher_len -= 1;
-                    }
+                    if self.d.launcher_len > 0 { self.d.launcher_len -= 1; }
                 }
                 b'\n' => {
-                    self.d.launcher = false;
-                    self.launcher_action(self.d.launcher_sel);
+                    if filtered[self.d.launcher_sel] {
+                        self.d.launcher = false;
+                        self.launcher_action(self.d.launcher_sel);
+                    }
                 }
                 0x1B => self.d.launcher = false,
                 k if (k as char).is_ascii_alphanumeric() || k == b' ' => {
@@ -2009,6 +2217,10 @@ impl<'a> Ui<'a> {
                     }
                 }
                 _ => {}
+            }
+            let filtered = self.launcher_filter();
+            if !filtered[self.d.launcher_sel] {
+                if let Some(i) = filtered.iter().position(|v| *v) { self.d.launcher_sel=i; }
             }
             return;
         }
@@ -2042,7 +2254,10 @@ impl<'a> Ui<'a> {
             KEY_F4 => {
                 self.d.view = View::Desktop;
                 if self.d.editor.name_len == 0 {
-                    self.d.editor.load("/mnt/note.txt");
+                    if !self.d.editor.load("/mnt/note.txt") {
+                        self.d.editor.name[..13].copy_from_slice(b"/mnt/note.txt");
+                        self.d.editor.name_len = 13;
+                    }
                 }
                 self.open_window(Kind::Editor, Rect::new(520, 120, 620, 520));
                 return;
@@ -2214,18 +2429,12 @@ impl<'a> Ui<'a> {
         match key {
             KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT => {
                 if let Some(i) = self.focused_index() {
-                    let r = &mut self.d.windows[i].r;
-                    match (self.d.mode, key) {
-                        (1, KEY_UP) => r.y = (r.y - 4).max(TOPBAR + 2),
-                        (1, KEY_DOWN) => r.y = (r.y + 4).min(H - r.h - 2),
-                        (1, KEY_LEFT) => r.x = (r.x - 4).max(2),
-                        (1, KEY_RIGHT) => r.x = (r.x + 4).min(W - r.w - 2),
-                        (2, KEY_UP) => r.h = (r.h - 8).max(160),
-                        (2, KEY_DOWN) => r.h = (r.h + 8).min(H - r.y - 2),
-                        (2, KEY_LEFT) => r.w = (r.w - 8).max(240),
-                        (2, KEY_RIGHT) => r.w = (r.w + 8).min(W - r.x - 2),
-                        _ => {}
-                    }
+                    self.d.windows[i].restore = None;
+                    let r = self.d.windows[i].r;
+                    let (dx,dy) = match key { KEY_UP=>(0,-8),KEY_DOWN=>(0,8),KEY_LEFT=>(-8,0),_=>(8,0) };
+                    self.d.windows[i].r = if self.d.mode==1 {
+                        clamp_rect(Rect::new(r.x+dx,r.y+dy,r.w,r.h))
+                    } else { desktop_geom::resize(r,2|8,dx,dy) };
                 }
             }
             0x1B | b'\n' => self.d.mode = 0,
@@ -2248,7 +2457,10 @@ impl<'a> Ui<'a> {
             3 => {
                 self.d.view = View::Desktop;
                 if self.d.editor.name_len == 0 {
-                    self.d.editor.load("/mnt/note.txt");
+                    if !self.d.editor.load("/mnt/note.txt") {
+                        self.d.editor.name[..13].copy_from_slice(b"/mnt/note.txt");
+                        self.d.editor.name_len = 13;
+                    }
                 }
                 self.open_window(Kind::Editor, Rect::new(520, 120, 620, 520));
             }
@@ -2362,9 +2574,10 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
 
     loop {
         let t0 = time_ms();
-        let mut entries = [(POLL_CONSOLE, 0u32); 1 + MAX_SESS];
-        let mut ids = [usize::MAX; 1 + MAX_SESS];
-        let mut n = 1usize;
+        let mut entries = [(POLL_CONSOLE, 0u32); 2 + MAX_SESS];
+        entries[1] = (POLL_MOUSE, 0);
+        let mut ids = [usize::MAX; 2 + MAX_SESS];
+        let mut n = 2usize;
         for i in 0..MAX_SESS {
             let s = &ui.d.sessions[i];
             if s.used && s.alive && s.read_fd >= 0 {
@@ -2382,7 +2595,16 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
             ui.on_key(key);
             dirty = true;
         }
-        for s in 1..n {
+        if mask & 2 != 0 {
+            ui.pointer_hide();
+            let mut event = MouseEvent::default();
+            for _ in 0..64 {
+                if mouse_read(&mut event) != 1 { break; }
+                dirty |= ui.on_mouse(event.dx, event.dy, event.buttons);
+            }
+            if !dirty { ui.pointer_show(); }
+        }
+        for s in 2..n {
             if mask & (1 << s) != 0 {
                 let idx = ids[s];
                 if idx != usize::MAX {
@@ -2390,6 +2612,10 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
                     dirty = true;
                 }
             }
+        }
+        if ui.d.toast_len > 0 && time_ms() >= ui.d.toast_until {
+            ui.d.toast_len=0;
+            dirty=true;
         }
         // Собираем уже завершённых детей, не блокируя цикл событий.
         ui.reap_children();
@@ -2410,7 +2636,9 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
             ui.d.prev_total = total;
             if !dirty {
                 // Частичная перерисовка: только верхняя панель.
+                ui.pointer_hide();
                 ui.draw_topbar();
+                ui.pointer_show();
                 ui.d.metrics.frames += 1;
                 ui.d.metrics.partial += 1;
             }

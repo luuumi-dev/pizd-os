@@ -187,6 +187,157 @@ def screendump(vm, path, timeout=5):
     raise AssertionError(f'no screendump at {path}')
 
 
+def monitor_command(vm, command):
+    """Send actual emulated-device input through QEMU's human monitor."""
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
+        monitor.settimeout(5)
+        monitor.connect(vm.monitor)
+        response = b''
+        while b'(qemu)' not in response:
+            part = monitor.recv(4096)
+            assert part, f'monitor closed before {command!r}'
+            response += part
+        monitor.sendall(command.encode() + b'\n')
+        response = b''
+        while b'(qemu)' not in response:
+            part = monitor.recv(4096)
+            assert part, f'monitor closed during {command!r}'
+            response += part
+        assert b'unknown command' not in response.lower(), response
+        return response
+
+
+def desktop_state(vm):
+    vm.send('\x04')
+    out = vm.until(b'[desktop-dump]').replace(b'\r', b'')
+    windows = []
+    for line in out.splitlines():
+        if line.startswith(b'win='):
+            windows.append(dict(item.split(b'=', 1) for item in line.split(b':')))
+    return out, windows
+
+
+def desktop_mouse_test(vm):
+    """Verify guest window state after PS/2 device events, without UI shortcuts."""
+    def state():
+        return desktop_state(vm)
+
+    def pointer(out):
+        x = re.search(rb'^pointer_x=(\d+)$', out, re.M)
+        y = re.search(rb'^pointer_y=(\d+)$', out, re.M)
+        assert x and y, out
+        return int(x[1]), int(y[1])
+
+    def move_to(x, y):
+        out, _ = state()
+        px, py = pointer(out)
+        while (px, py) != (x, y):
+            # Keep each PS/2 packet inside the signed-byte displacement range.
+            dx, dy = max(-40, min(40, x - px)), max(-40, min(40, y - py))
+            monitor_command(vm, f'mouse_move {dx} {dy}')
+            px, py = px + dx, py + dy
+            time.sleep(0.04)
+        time.sleep(0.15)
+        out, _ = state()
+        assert pointer(out) == (x, y), out
+
+    def button(pressed):
+        monitor_command(vm, f'mouse_button {1 if pressed else 0}')
+        time.sleep(0.15)
+
+    def click(x, y):
+        move_to(x, y)
+        button(True)
+        button(False)
+        return state()
+
+    def window(windows, kind):
+        matches = [w for w in windows if w[b'win'] == kind]
+        assert len(matches) == 1, windows
+        return matches[0]
+
+    def rect(win):
+        return tuple(int(win[k]) for k in (b'x', b'y', b'w', b'h'))
+
+    def focused(out, win):
+        assert re.search(rb'^focus=' + win[b'id'] + rb'$', out, re.M), out
+
+    def task_click(target):
+        _, windows = state()
+        ordered = sorted(windows, key=lambda w: int(w[b'id']))
+        slot = next(i for i, w in enumerate(ordered) if w[b'id'] == target[b'id'])
+        return click(12 + slot * 154 + 74, 780)
+
+    out, windows = state()
+    terminal = window(windows, b'terminal')
+    x, y = pointer(out)
+    move_to(x + 24, y + 16)
+
+    # Dragging the actual title bar changes position while retaining size.
+    x, y, w, h = rect(terminal)
+    move_to(x + 120, y + 17)
+    button(True)
+    move_to(x + 144, y + 33)
+    button(False)
+    out, windows = state()
+    terminal = window(windows, b'terminal')
+    assert rect(terminal) == (x + 24, y + 16, w, h), out
+    focused(out, terminal)
+
+    # Resize from the visible bottom-right corner; shrink avoids screen limits.
+    x, y, w, h = rect(terminal)
+    move_to(x + w - 3, y + h - 3)
+    button(True)
+    move_to(x + w - 35, y + h - 27)
+    button(False)
+    out, windows = state()
+    terminal = window(windows, b'terminal')
+    assert rect(terminal) == (x, y, w - 32, h - 24), out
+
+    # Maximize and restore must retain the pre-maximize rectangle.
+    saved = rect(terminal)
+    x, y, w, h = saved
+    out, windows = click(x + w - 49, y + 17)
+    terminal = window(windows, b'terminal')
+    assert terminal[b'max'] == b'1', out
+    assert rect(terminal)[2] > w and rect(terminal)[3] > h, out
+    mx, my, mw, _ = rect(terminal)
+    out, windows = click(mx + mw - 49, my + 17)
+    terminal = window(windows, b'terminal')
+    assert terminal[b'max'] == b'0' and rect(terminal) == saved, out
+
+    x, y, w, _ = rect(terminal)
+    out, windows = click(x + w - 81, y + 17)
+    terminal = window(windows, b'terminal')
+    assert terminal[b'min'] == b'1', out
+    out, windows = task_click(terminal)
+    terminal = window(windows, b'terminal')
+    assert terminal[b'min'] == b'0', out
+    focused(out, terminal)
+
+    # Open an application from the pointer-operated menu, switch focus through
+    # running-window buttons, and close using the title bar control.
+    out, _ = click(70, 22)
+    assert b'launcher=1' in out, out
+    out, windows = click(500, 216 + 34 * 2 + 12)
+    assert b'launcher=0' in out, out
+    files = window(windows, b'files')
+    focused(out, files)
+    out, windows = task_click(terminal)
+    terminal = window(windows, b'terminal')
+    focused(out, terminal)
+    out, windows = task_click(files)
+    files = window(windows, b'files')
+    focused(out, files)
+    x, y, w, _ = rect(files)
+    out, windows = click(x + w - 17, y + 17)
+    assert not any(w[b'win'] == b'files' for w in windows), out
+    assert b'pointer_buttons=0' in out, out
+    print('PASS: PS/2 pointer, click focus, title drag, corner resize, maximize/restore, '
+          'minimize/taskbar restore, menu launch and close')
+
+
 def ppm_stats(path):
     """Minimal binary PPM (P6) reader: size, bright pixels, chromatic pixels."""
     data = path.read_bytes()
@@ -634,7 +785,8 @@ def framebuffer_test():
 
 
 def desktop_test():
-    with tempfile.TemporaryDirectory(prefix='qemu-desktop-', dir='build') as temp:
+    # AF_UNIX paths are limited to 108 bytes, regardless of checkout depth.
+    with tempfile.TemporaryDirectory(prefix='qemu-desktop-') as temp:
         disk = Path(temp) / 'd.raw'
         with disk.open('wb') as f:
             f.truncate(2 * 1024 * 1024)
@@ -643,7 +795,7 @@ def desktop_test():
         vm = VM('desktop', disk, monitor=str(monitor))
         vm.monitor = str(monitor)
         try:
-            # Загрузка ведёт прямо в графический хаб.
+            # Загрузка ведёт прямо в графический рабочий стол.
             vm.boot()
             # Настоящий кадр гостя: монохромный, тёмный, с яркими глифами.
             screendump(vm, shot)
@@ -662,12 +814,14 @@ def desktop_test():
             vm.process.stdin.flush()
             assert vm.until(b'[desktop ready]'), vm.pending[-500:]
 
-            # Хаб: живая терминальная сессия и реальные окна.
+            # Рабочий стол: живая терминальная сессия и реальные окна.
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
-            assert b'view=hub' in out, out
+            assert b'view=desktop' in out, out
             assert b'win=terminal' in out, out
             assert b'sess=1:alive=1' in out, out
+
+            desktop_mouse_test(vm)
 
             # Esc — рабочий стол с окнами.
             vm.send('\x1b')
@@ -712,12 +866,19 @@ def desktop_test():
 
             # Опасные вызовы из чужого процесса должны отклоняться.
             vm.send('run usectest.elf\n')
-            time.sleep(1.0)
-            vm.send('\x04')
-            out = vm.until(b'[desktop-dump]')
+            deadline = time.monotonic() + 4.0
+            out = b''
+            while time.monotonic() < deadline:
+                time.sleep(0.4)
+                vm.send('\x04')
+                out = vm.until(b'[desktop-dump]')
+                if b'wait1=' in out:
+                    break
             assert b'screen=-22' in out, out
             assert b'fbmap=-1' in out, out
             assert b'fbrestore=-1' in out, out
+            assert b'mouse=-1' in out, out
+            assert b'mousepoll=-1' in out, out
             assert b'kill0=0' in out, out
             assert b'killinit=-1' in out, out
             assert b'sysinfo_len=-22' in out, out
@@ -807,7 +968,7 @@ def desktop_test():
             assert b'edited in desktop' in out, out
         finally:
             vm.close()
-        print('PASS: pixel desktop boots into the hub, live sessions, three windows, '
+        print('PASS: pixel desktop boots with live sessions, three windows, '
               'editor save, ps in a session, launcher, metrics, move/minimise, exit')
 
 

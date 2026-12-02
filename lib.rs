@@ -27,6 +27,7 @@ pub mod arch {
 
 pub mod drivers {
     pub mod keyboard;
+    pub mod mouse;
     pub mod fb;
     pub mod pci;
     pub mod virtio_blk;

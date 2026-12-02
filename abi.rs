@@ -136,6 +136,7 @@ pub const SYS_TIME: u64 = 37;
 
 pub const POLL_CONSOLE: u32 = 0;
 pub const POLL_PIPE_READ: u32 = 1;
+pub const POLL_MOUSE: u32 = 2;
 
 // --- Графический framebuffer ---
 /// `fb(op, a, b, c)`: 0=INFO (a=ptr на [u32;4]), 1=MAP (a=user VA), 2=RESTORE
@@ -157,6 +158,16 @@ pub const SYS_READLINE: u64 = 40;
 /// `spawn_stdio(path, path_len, in_fd, out_fd) -> pid`: запуск с заданными
 /// stdin/stdout без клонирования адресного пространства родителя.
 pub const SYS_SPAWN_STDIO: u64 = 41;
+/// `mouse(buf, len) -> 1 event | 0 empty | -errno`, nonblocking; display owner only.
+pub const SYS_MOUSE: u64 = 42;
+/// Relative pointer motion in screen coordinates; buttons: left=1, right=2, middle=4.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct MouseEvent {
+    pub dx: i32,
+    pub dy: i32,
+    pub buttons: u32,
+}
 
 /// Раскладка буфера `SYS_SYSINFO`: u64-поля, все значения — настоящие.
 pub const SI_UPTIME_MS: usize = 0;
@@ -230,6 +241,7 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_FB, name: "fb", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SYSINFO, name: "sysinfo", argc: 2, implemented: true, reserved: false },
     SyscallSpec { num: SYS_READLINE, name: "readline", argc: 3, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_MOUSE, name: "mouse", argc: 2, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SPAWN_STDIO, name: "spawn_stdio", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SCREEN, name: "screen", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_READKEY, name: "readkey", argc: 0, implemented: true, reserved: false },

@@ -74,6 +74,11 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
         kv("readme_open=", fd2);
     }
 
+    // Pointer input belongs to the desktop, including event readiness.
+    let mut mouse = MouseEvent::default();
+    kv("mouse=", mouse_read(&mut mouse));
+    kv("mousepoll=", poll(&[(POLL_MOUSE, 0)], 0) as i64);
+
     print("\n");
     exit(0);
 }

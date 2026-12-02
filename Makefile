@@ -15,6 +15,10 @@ $(BUILD)/sysconf_gen.rs: system.toml $(BUILD)/sysconf | $(BUILD)
 	./$(BUILD)/sysconf gen-artifact
 
 test: | $(BUILD)
+	rustc --edition 2021 --test tests/mouse_logic.rs -o $(BUILD)/mouse_tests
+	./$(BUILD)/mouse_tests
+	rustc --edition 2021 --test tests/desktop_geometry.rs -o $(BUILD)/desktop_tests
+	./$(BUILD)/desktop_tests
 	rustc --edition 2021 --test tests/host_tests.rs -o $(BUILD)/host_tests
 	./$(BUILD)/host_tests
 	rustc --edition 2021 --test tools/sysconf.rs -o $(BUILD)/sysconf_tests
@@ -60,7 +64,7 @@ $(BUILD)/isr.o: arch/x86_64/isr.asm | $(BUILD)
 USER_PROGS := hello ucat uedit ush spin uexec ufork uforkctx usig uhttp utui ufd upipe upoll ucrash ufb usectest
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .elf,$(USER_PROGS)))
 
-$(BUILD)/lib%.a: user/%.rs user/usys.rs user/gfx.rs user/uobj.rs abi.rs $(BUILD)/sysconf_gen.rs Makefile | $(BUILD)
+$(BUILD)/lib%.a: user/%.rs user/usys.rs user/gfx.rs user/uobj.rs user/desktop_geom.rs abi.rs $(BUILD)/sysconf_gen.rs Makefile | $(BUILD)
 	rustc --edition 2021 --crate-type=staticlib -O \
 		-C panic=abort -C no-redzone=yes -C relocation-model=static \
 		user/$*.rs -o $@

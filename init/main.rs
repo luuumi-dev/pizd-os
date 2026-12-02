@@ -55,10 +55,12 @@ pub extern "C" fn start_kernel(mb_info_addr: u64) -> ! {
     crate::pr_info!("arch/x86_64: GDT + TSS loaded (Ring 3 segments ready)");
 
     idt::init();
-    crate::pr_info!("arch/x86_64: IDT loaded (exceptions + IRQ0/1 + int 0x80)");
+    crate::pr_info!("arch/x86_64: IDT loaded (exceptions + IRQ0/1/12 + int 0x80)");
 
     pic::init();
     pit::init();
+    let mouse_ready = crate::drivers::mouse::init();
+    crate::pr_info!("ps2-mouse: {}", if mouse_ready { "ready (IRQ12)" } else { "unavailable" });
     crate::pr_info!("clocksource: PIT initialized at {} Hz", pit::HZ);
 
     pmm::init(mb_info_addr);

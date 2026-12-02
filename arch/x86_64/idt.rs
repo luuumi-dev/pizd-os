@@ -82,7 +82,7 @@ extern "C" {
     fn isr0(); fn isr1(); fn isr2(); fn isr3(); fn isr4(); fn isr5(); fn isr6(); fn isr7();
     fn isr8(); fn isr9(); fn isr10(); fn isr11(); fn isr12(); fn isr13(); fn isr14(); fn isr15();
     fn isr16(); fn isr17(); fn isr18(); fn isr19(); fn isr20(); fn isr21();
-    fn isr32(); fn isr33(); fn isr128();
+    fn isr32(); fn isr33(); fn isr44(); fn isr128();
 }
 
 pub fn init() {
@@ -99,6 +99,7 @@ pub fn init() {
         }
         IDT[32].set(isr32 as *const () as u64, 0x8E);
         IDT[33].set(isr33 as *const () as u64, 0x8E);
+        IDT[44].set(isr44 as *const () as u64, 0x8E);
         IDT[128].set(isr128 as *const () as u64, 0xEE); // DPL=3 for int 0x80
 
         let ptr = IdtPtr {
@@ -180,6 +181,10 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
         33 => {
             keyboard::handle_irq();
             pic::send_eoi(1);
+        }
+        44 => {
+            crate::drivers::mouse::handle_irq();
+            pic::send_eoi(12);
         }
         128 => {
             let from_user = (tf.cs & 3) == 3;
@@ -491,6 +496,13 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                             ]);
                             let ready = match kind {
                                 abi::POLL_CONSOLE => crate::drivers::tty::input_pending(),
+                                abi::POLL_MOUSE => {
+                                    if crate::drivers::fb::owner() != sched::current_pid() {
+                                        tf.rax = (-1i64) as u64;
+                                        return;
+                                    }
+                                    crate::drivers::mouse::has_pending()
+                                },
                                 abi::POLL_PIPE_READ => {
                                     // id — это fd; канал нужно разрешить через таблицу.
                                     let slot = sched::current_slot();
@@ -677,6 +689,26 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         }
                         _ => tf.rax = (-22i64) as u64,
                     }
+                }
+                abi::SYS_MOUSE => {
+                    if crate::drivers::fb::owner() != sched::current_pid() {
+                        tf.rax = (-1i64) as u64;
+                        return;
+                    }
+                    if tf.rsi < core::mem::size_of::<abi::MouseEvent>() as u64 {
+                        tf.rax = (-22i64) as u64;
+                        return;
+                    }
+                    let Some(out) = user_buf(tf.rdi, 12, true) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    tf.rax = if let Some(event) = crate::drivers::mouse::try_pop() {
+                        out[..4].copy_from_slice(&event.dx.to_le_bytes());
+                        out[4..8].copy_from_slice(&event.dy.to_le_bytes());
+                        out[8..12].copy_from_slice(&event.buttons.to_le_bytes());
+                        1
+                    } else { 0 };
                 }
                 abi::SYS_READKEY => {
                     // Блокирующее чтение одного нажатия: TUI не хочет построчный ввод.

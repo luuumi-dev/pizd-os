@@ -50,3 +50,11 @@ pub fn send_eoi(irq: u8) {
         outb(PIC1_CMD, 0x20);
     }
 }
+
+/// Enable the auxiliary PS/2 interrupt and the slave PIC cascade.
+pub fn enable_mouse() {
+    unsafe {
+        outb(PIC1_DATA, inb(PIC1_DATA) & !(1 << 2));
+        outb(PIC2_DATA, inb(PIC2_DATA) & !(1 << 4));
+    }
+}
