@@ -128,7 +128,8 @@
 Честно: это программный растеризатор. Аппаратного ускорения, vsync и гарантии
 60 FPS нет; возможен tearing. Окна сделаны непрозрачными ради отзывчивости в
 TCG; настоящее размытие подложки применяется к меню, метрикам и модальным
-поверхностям. Скриншоты: `build/shots/01_hub.png`, `02_desktop_terminal.png`,
+поверхностям. Аудит безопасности и исправления: `docs/security/AUDIT.md`.
+Скриншоты: `docs/design/screenshots/01_hub.png`, `02_desktop_terminal.png`,
 `03_three_windows.png`, `04_launcher.png`, `05_metrics.png`.
 
 ## Устройство
