@@ -46,6 +46,11 @@ $(BUILD)/fonts.stamp: tools/genfonts.py | $(BUILD)
 	python3 tools/genfonts.py $(FONT_DIR)
 	touch $@
 
+ASSET_DIR := $(BUILD)/assets
+$(BUILD)/assets.stamp: tools/genobject.py | $(BUILD)
+	python3 tools/genobject.py $(ASSET_DIR)
+	touch $@
+
 $(BUILD)/boot.o: arch/x86_64/boot.asm | $(BUILD)
 	nasm -f elf64 $< -o $@
 
@@ -64,7 +69,7 @@ $(BUILD)/%.elf: $(BUILD)/lib%.a
 	ld -m elf_x86_64 -Ttext=0x40001000 -nostdlib --gc-sections -e _start $< -o $@
 
 KERNEL_SOURCES := $(shell find arch drivers fs init kernel mm net -name '*.rs') abi.rs perm.rs
-$(BUILD)/libkernel.a: lib.rs Makefile $(BUILD)/sysconf_gen.rs $(BUILD)/fonts.stamp $(USER_ELFS) $(KERNEL_SOURCES) | $(BUILD)
+$(BUILD)/libkernel.a: lib.rs Makefile $(BUILD)/sysconf_gen.rs $(BUILD)/fonts.stamp $(BUILD)/assets.stamp $(USER_ELFS) $(KERNEL_SOURCES) | $(BUILD)
 	rustc --edition 2021 --crate-type=staticlib -O \
 		-C panic=abort -C no-redzone=yes -C relocation-model=static -C code-model=kernel \
 		lib.rs -o $@

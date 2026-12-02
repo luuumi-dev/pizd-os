@@ -173,3 +173,56 @@ fn test_vmm_huge_page_conflict() {
     assert_eq!(vmm.translate(0x0010_1234), Some(0x0010_1234));
     assert_eq!(vmm.map_page(0x0010_0000, 0x0050_0000, PAGE_WRITABLE), Err(VmmError::HugePageConflict));
 }
+
+// --- Generated resource integrity -----------------------------------------
+// The build produces font atlases and the cached halftone object; the desktop
+// trusts these files at runtime, so their format is checked here.
+
+fn read_le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+fn read_le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+#[test]
+fn font_atlases_are_sorted_and_in_bounds() {
+    for name in ["mono13", "sans18", "sans30", "display64"] {
+        let path = format!("build/fonts/{name}.fnt");
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert!(data.len() >= 16, "{path}: short header");
+        assert_eq!(read_le32(&data, 0), 0x3254_4E46, "{path}: magic");
+        let cell_h = read_le16(&data, 4) as usize;
+        let max_w = read_le16(&data, 8) as usize;
+        let count = read_le16(&data, 10) as usize;
+        let stride = read_le32(&data, 12) as usize;
+        assert!(cell_h > 0 && max_w > 0 && count > 0, "{path}: empty atlas");
+        assert_eq!(stride, max_w, "{path}: stride");
+        let bitmap = 16 + count * 8;
+        assert!(
+            data.len() >= bitmap + count * cell_h * stride,
+            "{path}: truncated bitmap"
+        );
+        let mut prev = 0u32;
+        for i in 0..count {
+            let cp = read_le32(&data, 16 + i * 8);
+            assert!(cp > prev, "{path}: codepoints not strictly increasing at {i}");
+            prev = cp;
+            let adv = read_le16(&data, 16 + i * 8 + 4) as usize;
+            assert!(adv > 0 && adv <= max_w * 2, "{path}: bad advance {adv}");
+        }
+        // Cyrillic must be present: the UI is Russian. The display atlas has
+        // uppercase only, so check 'А' (U+0410), present in every atlas.
+        let has_cyrillic = (0..count).any(|i| read_le32(&data, 16 + i * 8) == 0x0410);
+        assert!(has_cyrillic, "{path}: no Cyrillic glyphs");
+    }
+}
+
+#[test]
+fn halftone_object_is_bounded_and_not_empty() {
+    let data = std::fs::read("build/assets/object600.bin").expect("object600.bin");
+    assert_eq!(data.len(), 600 * 600);
+    assert!(data.iter().all(|b| *b <= 3), "object mask value out of range");
+    let lit = data.iter().filter(|b| **b != 0).count();
+    assert!(lit > 20_000, "object has too few lit pixels: {lit}");
+}

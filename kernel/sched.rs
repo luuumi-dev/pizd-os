@@ -701,6 +701,14 @@ pub fn idle_wakeups() -> u64 {
     IDLE_WAKEUPS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Жив ли процесс с таким pid (не зомби и не мёртвый).
+pub fn pid_alive(pid: u32) -> bool {
+    let s = SCHED.lock();
+    s.tasks.iter().any(|t| {
+        t.pid == pid && !matches!(t.state, TaskState::Unused | TaskState::Zombie | TaskState::Dead)
+    })
+}
+
 /// Число живых задач, включая swapper/0.
 pub fn process_count() -> usize {
     let s = SCHED.lock();

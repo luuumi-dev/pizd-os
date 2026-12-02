@@ -12,6 +12,7 @@
 5. **Загрузка программ (`kernel/elf.rs`, `kernel/exec.rs`)** — ELF64, отдельное адресное пространство, стек с `argc/argv`, вход с `rsp ≡ 8 (mod 16)` по соглашению SysV.
 6. **Хранение (`drivers/virtio_blk.rs`, `fs/`)** — legacy VirtIO-blk (polled) и RUSTFS v2; `fs/path.rs` — единственная точка сопоставления путей.
 7. **Пользовательский ABI (`arch/x86_64/idt.rs`, `user/usys.rs`)** — `int 0x80`, аргументы в RDI/RSI/RDX/R10, отрицательные коды ошибок.
+8. **Графика (`drivers/fb.rs`, `user/gfx.rs`, `user/utui.rs`)** — Bochs VBE, линейный framebuffer, программный композитор и шрифтовые атласы. Ядро владеет режимом и отображает LFB в процесс рабочего стола; пиксели рисует Ring 3.
 
 ## Адресное пространство
 
@@ -19,25 +20,28 @@
 - Пользовательский код и стек: от `0x4000_0000`, отдельный PML4 на процесс.
 - `PML4[0].USER=1` нужен, чтобы CPU мог обойти `PDPT[1..]`; защита ядра обеспечивается `PDPT[0].USER=0` и `U=0` на всех 2 MiB записях.
 - `destroy_user_pml4` освобождает только пользовательские листья и приватные таблицы, пропуская общий `PDPT[0]`.
+- Framebuffer отображается по `FB_VA = 0x4000_0000_0000` (PML4[128]) только в процесс рабочего стола. `clone_user_pml4` не копирует PML4[128], поэтому `fork`/`execve` это окно не наследуют. Страницы помечены программным битом `PAGE_DEVICE`, и `destroy_user_pml4` не возвращает MMIO-фреймы в PMM.
 
 ## Системные вызовы
 
-| № | Имя | Аргументы |
-|---|---|---|
-| 0 | `SYS_READ` | `fd, buf, len` — только консоль (`fd=0`) |
-| 1 | `SYS_WRITE` | `fd, buf, len` |
-| 39 | `SYS_GETPID` | — |
-| 60 | `SYS_EXIT` | `code` |
-| 62 | `SYS_FREAD` | `path, path_len, buf, len` |
-| 63 | `SYS_FWRITE` | `path, path_len, buf, len` |
-| 64 | `SYS_SPAWN` | `path, path_len, args, args_len` → pid |
-| 65 | `SYS_WAITPID` | `pid` → код выхода или `-ECHILD` |
-| 66 | `SYS_LIST` | `path, path_len, buf, len` — имена, каталоги с `/` |
-| 67 | `SYS_MKDIR` | `path, path_len` |
-| 68 | `SYS_PS` | `buf, len` — текст таблицы задач |
-| 69 | `SYS_KILL` | `pid` |
+Единственный источник номеров — `abi.rs`; ядро, `user/usys.rs` и хостовые тесты
+включают один и тот же файл, поэтому номера не расходятся. Диапазоны: `0..=127`
+— основной ABI, `128..=255` — расширения и диагностика.
 
-Все указатели проверяются `is_user_range_mapped` с учётом прав на запись; длина пути ограничена 64 байтами.
+| Группа | Вызовы |
+|---|---|
+| Ввод-вывод | `read`, `write`, `open`, `close`, `lseek`, `fstat` |
+| Процессы | `getpid`, `exit`, `waitpid`, `spawn`, `kill`, `fork`, `execve` |
+| Файлы | `mkdir`, `unlink`, `list`, `fread`, `fwrite`, `chmod` |
+| Права | `getuid`, `getgid`, `setuid`, `setgid` |
+| Сеть | `socket`, `connect`, `send`, `recv`, `resolve` |
+| Экран/ввод | `screen`, `readkey`, `poll`, `pipe`, `dup2`, `time_ms` |
+| Графика | `fb` (INFO/MAP/INIT/RESTORE), `sysinfo` (реальные счётчики) |
+| Диагностика | `ps` |
+
+Все указатели проверяются `is_user_range_mapped` с учётом прав на запись; длина
+пути ограничена 64 байтами. `SYS_FB` отображает только физическую память LFB,
+а не произвольный адрес.
 
 ## Файловая система
 

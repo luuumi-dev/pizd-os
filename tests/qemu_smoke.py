@@ -14,9 +14,13 @@ KERNEL_PROMPT = b'pizd> '
 
 
 class VM:
-    def __init__(self, label, disk=None, readonly=False, extra=None):
+    def __init__(self, label, disk=None, readonly=False, extra=None, monitor=None):
         args = ['qemu-system-x86_64', '-kernel', 'build/os.elf', '-m', '64M',
-                '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot']
+                '-display', 'none', '-serial', 'stdio', '-no-reboot']
+        if monitor:
+            args += ['-monitor', f'unix:{monitor},server,nowait']
+        else:
+            args += ['-monitor', 'none']
         if extra:
             args += extra
         if disk:
@@ -156,6 +160,66 @@ def main():
     network_test()
     stack_guard_test()
     desktop_test()
+
+
+def screendump(vm, path, timeout=5):
+    """Ask the QEMU monitor for a PPM screendump and wait for the file."""
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            s.connect(vm.monitor)
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+    time.sleep(0.15)
+    s.sendall(f'screendump {path}\n'.encode())
+    time.sleep(0.4)
+    s.close()
+    for _ in range(40):
+        if path.exists() and path.stat().st_size > 0:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f'no screendump at {path}')
+
+
+def ppm_stats(path):
+    """Minimal binary PPM (P6) reader: size, bright pixels, chromatic pixels."""
+    data = path.read_bytes()
+    fields = []
+    i = 0
+    while len(fields) < 4:
+        while i < len(data) and data[i:i+1].isspace():
+            i += 1
+        if data[i:i+1] == b'#':
+            while i < len(data) and data[i:i+1] not in (b'\n', b'\r'):
+                i += 1
+            continue
+        j = i
+        while j < len(data) and not data[j:j+1].isspace():
+            j += 1
+        fields.append(data[i:j])
+        i = j
+    assert fields[0] == b'P6', fields[0]
+    w, h = int(fields[1]), int(fields[2])
+    i += 1
+    px = data[i:i + w * h * 3]
+    assert len(px) == w * h * 3, (len(px), w * h * 3)
+    bright = 0
+    chromatic = 0
+    dark = 0
+    for k in range(0, len(px), 3):
+        r, g, b = px[k], px[k+1], px[k+2]
+        if r > 200 or g > 200 or b > 200:
+            bright += 1
+        if abs(r - g) > 2 or abs(g - b) > 2:
+            chromatic += 1
+        if r < 40 and g < 40 and b < 40:
+            dark += 1
+    return w, h, bright, chromatic, dark
 
 
 def filesystem_test():
@@ -530,10 +594,20 @@ def desktop_test():
         disk = Path(temp) / 'd.raw'
         with disk.open('wb') as f:
             f.truncate(2 * 1024 * 1024)
-        vm = VM('desktop', disk)
+        monitor = (Path(temp) / 'mon.sock').resolve()
+        shot = (Path(temp) / 'hub.ppm').resolve()
+        vm = VM('desktop', disk, monitor=str(monitor))
+        vm.monitor = str(monitor)
         try:
             # Загрузка ведёт прямо в графический хаб.
             vm.boot()
+            # Настоящий кадр гостя: монохромный, тёмный, с яркими глифами.
+            screendump(vm, shot)
+            w, h, bright, chromatic, dark = ppm_stats(shot)
+            assert (w, h) == (1280, 800), (w, h)
+            assert chromatic == 0, f'{chromatic} chromatic pixels in a monochrome UI'
+            assert bright > 2000, bright
+            assert dark > w * h // 2, dark
             vm.to_kernel()
             assert b'RUSTFS created' in vm.command('mkfs')
             out = vm.write_file('/mnt/note.txt', ['desktop test line'])

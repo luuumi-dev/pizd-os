@@ -97,6 +97,23 @@ try:
     shot('05_metrics.ppm')
     send(b'\x19'); pump(1.0)
 
+    # Settings.
+    send(b'\x95'); pump(1.0)
+    shot('06_settings.ppm')
+    send(b'\x1b'); pump(0.3)
+
+    # A new terminal running a real command.
+    send(b'\x0e'); pump(1.0)
+    send(b'ps\n'); pump(1.0)
+    shot('07_terminal_ps.ppm')
+
+    # Editor with real typed text.
+    send(b'\x93'); pump(0.8)
+    send(b'hello from the pixel editor\n'); pump(1.5)
+    shot('08_editor.ppm')
+    pump(1.5)
+    shot('08b_editor.ppm')
+
     # Text state dump for automated checks.
     pending = b''
     send(b'\x04')
