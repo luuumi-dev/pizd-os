@@ -4,6 +4,7 @@ import os, select, socket, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+PREFIX = os.environ.get('SHOT_PREFIX', '')
 OUT = ROOT / 'docs' / 'design' / 'screenshots'
 OUT.mkdir(parents=True, exist_ok=True)
 TMP = ROOT / 'build' / 'shots'
@@ -68,7 +69,7 @@ def shot(name):
     if ppm.exists():
         from PIL import Image
         im = Image.open(ppm)
-        png = (OUT / Path(name).with_suffix('.png').name).resolve()
+        png = (OUT / (PREFIX + Path(name).with_suffix('.png').name)).resolve()
         im.save(png)
         print('shot', png.name, im.size, png.stat().st_size)
     else:
@@ -102,7 +103,14 @@ try:
     # Settings.
     send(b'\x95'); pump(1.0)
     shot('06_settings.ppm')
+
+    # Transparency off: Settings is focused, 't' toggles it, then open the
+    # launcher to show the opaque mode.
+    send(b't'); pump(0.4)
+    send(b'\x91'); pump(0.8)
+    shot('09_no_transparency.ppm')
     send(b'\x1b'); pump(0.3)
+    send(b't'); pump(0.3)
 
     # A new terminal running a real command.
     send(b'\x0e'); pump(1.0)

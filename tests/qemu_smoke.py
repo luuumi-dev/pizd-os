@@ -590,12 +590,18 @@ def stack_guard_test():
     print('PASS: kernel stack overflow hits the guard page and is reported as a double fault')
 
 
+def free_kb(out):
+    m = re.search(rb'free (\d+) KB', out)
+    return int(m.group(1)) if m else None
+
+
 def framebuffer_test():
     """The pixel path independently of the desktop: mode, map, draw, restore."""
     vm = VM('framebuffer')
     try:
         vm.boot()
         vm.to_kernel()
+        before = free_kb(vm.command('free'))
         vm.process.stdin.write(b'run ufb.elf\n')
         vm.process.stdin.flush()
         out = vm.until(b'ufb: frame drawn')
@@ -607,6 +613,10 @@ def framebuffer_test():
         vm.prompt = KERNEL_PROMPT
         out = vm.command('free')
         assert b'PMM:' in out, out
+        after = free_kb(out)
+        # The 1000 mapped LFB pages and the process must return to the PMM.
+        assert before is not None and after is not None, (before, after)
+        assert after + 1024 >= before, f'PMM leak after ufb: {before} -> {after} KB'
     finally:
         vm.close()
     print('PASS: framebuffer mode, LFB mapping, drawing and text-mode restore')
