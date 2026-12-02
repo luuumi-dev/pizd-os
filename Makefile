@@ -41,6 +41,11 @@ test: | $(BUILD)
 $(BUILD):
 	mkdir -p $(BUILD)
 
+FONT_DIR := $(BUILD)/fonts
+$(BUILD)/fonts.stamp: tools/genfonts.py | $(BUILD)
+	python3 tools/genfonts.py $(FONT_DIR)
+	touch $@
+
 $(BUILD)/boot.o: arch/x86_64/boot.asm | $(BUILD)
 	nasm -f elf64 $< -o $@
 
@@ -50,7 +55,7 @@ $(BUILD)/isr.o: arch/x86_64/isr.asm | $(BUILD)
 USER_PROGS := hello ucat uedit ush spin uexec ufork uforkctx usig uhttp utui ufd upipe upoll ucrash ufb
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .elf,$(USER_PROGS)))
 
-$(BUILD)/lib%.a: user/%.rs user/usys.rs abi.rs $(BUILD)/sysconf_gen.rs Makefile | $(BUILD)
+$(BUILD)/lib%.a: user/%.rs user/usys.rs user/gfx.rs abi.rs $(BUILD)/sysconf_gen.rs Makefile | $(BUILD)
 	rustc --edition 2021 --crate-type=staticlib -O \
 		-C panic=abort -C no-redzone=yes -C relocation-model=static \
 		user/$*.rs -o $@
@@ -59,7 +64,7 @@ $(BUILD)/%.elf: $(BUILD)/lib%.a
 	ld -m elf_x86_64 -Ttext=0x40001000 -nostdlib --gc-sections -e _start $< -o $@
 
 KERNEL_SOURCES := $(shell find arch drivers fs init kernel mm net -name '*.rs') abi.rs perm.rs
-$(BUILD)/libkernel.a: lib.rs Makefile $(BUILD)/sysconf_gen.rs $(USER_ELFS) $(KERNEL_SOURCES) | $(BUILD)
+$(BUILD)/libkernel.a: lib.rs Makefile $(BUILD)/sysconf_gen.rs $(BUILD)/fonts.stamp $(USER_ELFS) $(KERNEL_SOURCES) | $(BUILD)
 	rustc --edition 2021 --crate-type=staticlib -O \
 		-C panic=abort -C no-redzone=yes -C relocation-model=static -C code-model=kernel \
 		lib.rs -o $@

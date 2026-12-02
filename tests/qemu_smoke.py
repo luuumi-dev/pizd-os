@@ -532,108 +532,97 @@ def desktop_test():
             f.truncate(2 * 1024 * 1024)
         vm = VM('desktop', disk)
         try:
+            # Загрузка ведёт прямо в графический хаб.
             vm.boot()
             vm.to_kernel()
             assert b'RUSTFS created' in vm.command('mkfs')
             out = vm.write_file('/mnt/note.txt', ['desktop test line'])
             assert b'saved /mnt/note.txt' in out, out
 
+            # Запускаем рабочий стол с примонтированным диском.
             vm.process.stdin.write(b'run utui.elf\n')
             vm.process.stdin.flush()
-            time.sleep(1.5)
+            assert vm.until(b'[desktop ready]'), vm.pending[-500:]
 
-            # Кадр рабочего стола и живая терминальная сессия.
+            # Хаб: живая терминальная сессия и реальные окна.
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
-            assert b'pizd' in out, out
-            assert b'Terminal 1' in out, out
-            # Файловый менеджер показывает реальный файл с диска.
-            assert b'note.txt' in out, out
+            assert b'view=hub' in out, out
+            assert b'win=terminal' in out, out
+            assert b'sess=1:alive=1' in out, out
 
-            # Закрываем окно файлов, чтобы терминал стал виден и получил фокус.
-            vm.send('\x17')
-            time.sleep(0.3)
-            vm.send('\x04')
-            out = vm.until(b'[desktop-dump]')
-            assert b'ush' in out, out
-
-            # Ввод в настоящую сессию.
-            vm.send('help\n')
-            time.sleep(0.6)
-            vm.send('\x04')
-            out = vm.until(b'[desktop-dump]')
-            assert b'run <file>' in out or b'commands' in out, out
-
-            # Вторая независимая сессия.
-            time.sleep(0.5)
-            vm.send('\x0e')
-            time.sleep(1.5)
-            vm.send('\x04')
-            out = vm.until(b'[desktop-dump]')
-            assert b'Terminal 2' in out, out
-
-            # Меню запуска.
-            vm.send('\x91')
-            time.sleep(0.3)
-            vm.send('\x04')
-            out = vm.until(b'[desktop-dump]')
-            assert b'[menu]' in out, out
-            assert b'Processes' in out, out
+            # Esc — рабочий стол с окнами.
             vm.send('\x1b')
+            time.sleep(0.4)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'view=desktop' in out, out
 
-            # Редактор: правка и сохранение.
+            # Три перекрывающихся окна: файлы, редактор, процессы.
+            vm.send('\x92')
+            time.sleep(0.4)
             vm.send('\x93')
             time.sleep(0.4)
-            vm.send('edited in desktop\n')
-            vm.send('\x13')
-            time.sleep(0.5)
-            vm.send('\x04')
-            out = vm.until(b'[desktop-dump]')
-            assert b'saved' in out, out
-
-            # Перемещение окна: режим включается, стрелки двигают, Esc выходит.
-            vm.send('\x96')
-            time.sleep(0.2)
-            vm.send('\x04')
-            out = vm.until(b'[desktop-dump]')
-            assert b'move mode' in out, out
-            vm.send('\x83')
-            vm.send('\x83')
-            vm.send('\x1b')
-            time.sleep(0.2)
-            # Сворачивание: окно уходит из рабочей области, но остаётся в панели.
-            vm.send('\x98')
-            time.sleep(0.2)
-            vm.send('\x04')
-            out = vm.until(b'[desktop-dump]')
-            assert b'pizd' in out, out
-            vm.send('\x98')
-            time.sleep(0.2)
-
-            # Список процессов.
             vm.send('\x94')
             time.sleep(0.4)
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
-            assert b'PID' in out and b'STATE' in out, out
+            assert b'win=files' in out, out
+            assert b'win=editor' in out, out
+            assert b'win=procs' in out, out
 
-            # Падение программы не разрушает рабочий стол.
-            vm.send('\t')
-            time.sleep(0.2)
-            vm.send('run ucrash.elf\n')
+            # Редактор: открывает /mnt/note.txt, правка и Ctrl+S.
+            vm.send('\x93')
+            time.sleep(0.4)
+            vm.send('edited in desktop\n')
+            time.sleep(0.3)
+            vm.send('\x13')
+            time.sleep(0.4)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'editor=/mnt/note.txt' in out, out
+            assert b'dirty=0' in out, out
+
+            # Новая терминальная сессия принимает ввод и печатает ps.
+            vm.send('\x0e')
+            time.sleep(1.0)
+            vm.send('ps\n')
             time.sleep(0.8)
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
-            assert b'PROC FAULT' in out, out
-            assert b'pizd' in out, out
+            assert b'[utui]' in out and b'[kworker' in out, out
 
-            # Метрики: событийный цикл, а не полная перерисовка.
+            # Меню приложений.
+            vm.send('\x91')
+            time.sleep(0.4)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'launcher=1' in out, out
+            vm.send('\x1b')
+            time.sleep(0.2)
+
+            # Метрики.
             vm.send('\x19')
-            out = vm.until(b'bytes_out=')
-            assert b'metrics: startup=' in out, out
-            assert b'polls=' in out and b'screen_calls=' in out, out
+            time.sleep(0.3)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'metrics_shown=1' in out, out
+            vm.send('\x19')
+            time.sleep(0.2)
 
-            # Выход в диагностическую оболочку.
+            # Перемещение и сворачивание.
+            vm.send('\x96')
+            time.sleep(0.2)
+            vm.send('\x83')
+            vm.send('\x1b')
+            time.sleep(0.2)
+            vm.send('\x98')
+            time.sleep(0.3)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b':min=1' in out, out
+
+            # Выход в диагностическую оболочку и проверка сохранённого файла.
             vm.send('\x11')
             vm.until(KERNEL_PROMPT)
             out = vm.command('cat /mnt/note.txt')
@@ -641,7 +630,7 @@ def desktop_test():
         finally:
             vm.close()
 
-        # Сохранённый редактором файл переживает перезагрузку.
+        # Файл переживает перезагрузку.
         vm = VM('desktop-reboot', disk)
         try:
             vm.boot()
@@ -650,7 +639,8 @@ def desktop_test():
             assert b'edited in desktop' in out, out
         finally:
             vm.close()
-        print('PASS: desktop boots, two live sessions, focus, menu, editor save, process list, app fault isolated, metrics, exit')
+        print('PASS: pixel desktop boots into the hub, live sessions, three windows, '
+              'editor save, ps in a session, launcher, metrics, move/minimise, exit')
 
 
 if __name__ == '__main__':

@@ -1,45 +1,40 @@
-//! udesktop — рабочий стол в текстовом режиме VGA (80×25, символ + атрибут).
+//! utui — графический рабочий стол pizd OS.
 //!
-//! Всё строится из знакомест: рамки, панель задач, меню, окна приложений.
-//! Экран принадлежит этому процессу: он собирает кадр в буфер и отправляет в
-//! ядро только изменившиеся строки.
+//! Экран принадлежит этому процессу: он пишет пиксели прямо в отображённый
+//! framebuffer. Ядро даёт режим, ввод, процессы, каналы и реальные счётчики;
+//! окна, композиция, акрил, приложения и точечные изображения живут здесь.
 //!
-//! Терминальные окна — настоящие сессии: дочерний процесс (ush или любая
-//! программа) работает через два канала, поэтому у каждой сессии свой ввод,
-//! вывод и история. Ядро даёт каналы, `dup2`, `poll`, экран и ввод; логика окон,
-//! меню, файлового менеджера и редактора живёт здесь.
+//! Терминальные окна — настоящие процессы через два канала. Файлы и редактор
+//! работают с настоящей файловой системой. Никаких нарисованных «кнопок» на
+//! статичной картинке: каждая поверхность — живой элемент.
 
 #![no_std]
 #![no_main]
 
+mod gfx;
 mod usys;
 
 use core::panic::PanicInfo;
+use gfx::*;
 use usys::*;
 
-mod config {
-    include!("../build/sysconf_gen.rs");
-}
-
-const W: usize = 80;
-const H: usize = 25;
-const ALL_ROWS: u32 = (1 << H) - 1;
+const W: i32 = 1280;
+const H: i32 = 800;
+const TOPBAR: i32 = 44;
 
 const MAX_WIN: usize = 8;
 const MAX_SESS: usize = 4;
-const SESS_COLS: usize = 76;
-const SESS_ROWS: usize = 16;
+const TERM_COLS: usize = 120;
+const TERM_ROWS: usize = 40;
 const EDIT_CAP: usize = 4096;
-const LIST_CAP: usize = 1024;
-const PS_CAP: usize = 1024;
+const LIST_CAP: usize = 2048;
+const PS_CAP: usize = 2048;
 
 // Клавиши, которые ядро отдаёт отдельными кодами.
 const KEY_UP: u8 = 0x80;
 const KEY_DOWN: u8 = 0x81;
 const KEY_LEFT: u8 = 0x82;
 const KEY_RIGHT: u8 = 0x83;
-const KEY_PGUP: u8 = 0x86;
-const KEY_PGDN: u8 = 0x87;
 const KEY_F1: u8 = 0x90;
 const KEY_F2: u8 = 0x91;
 const KEY_F3: u8 = 0x92;
@@ -50,10 +45,17 @@ const KEY_F7: u8 = 0x96;
 const KEY_F8: u8 = 0x97;
 const KEY_F9: u8 = 0x98;
 
-type Cell = u16;
+// Шрифтовые буферы. Данные лежат в RamFS, копируются один раз при старте.
+static mut MONO_BUF: [u8; 32768] = [0; 32768];
+static mut SANS_BUF: [u8; 80000] = [0; 80000];
+static mut SANS30_BUF: [u8; 210000] = [0; 210000];
+static mut DISPLAY_BUF: [u8; 700000] = [0; 700000];
 
-const fn cell(ch: u8, attr: u16) -> Cell {
-    ((attr & 0xFF) << 8) | ch as u16
+struct Fonts {
+    mono: Option<Font<'static>>,
+    sans: Option<Font<'static>>,
+    sans30: Option<Font<'static>>,
+    display: Option<Font<'static>>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -69,12 +71,12 @@ enum Kind {
 impl Kind {
     fn title(self) -> &'static str {
         match self {
-            Kind::Terminal => "Terminal",
-            Kind::Files => "Files",
-            Kind::Editor => "Editor",
-            Kind::Procs => "Processes",
-            Kind::Settings => "Settings",
-            Kind::Help => "Help",
+            Kind::Terminal => "Терминал",
+            Kind::Files => "Файлы",
+            Kind::Editor => "Редактор",
+            Kind::Procs => "Процессы",
+            Kind::Settings => "Настройки",
+            Kind::Help => "Справка",
         }
     }
 }
@@ -83,15 +85,12 @@ impl Kind {
 struct Window {
     used: bool,
     kind: Kind,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
+    r: Rect,
     z: u8,
-    title: [u8; 24],
-    title_len: usize,
     session: usize,
     minimized: bool,
+    title: [u8; 32],
+    title_len: usize,
 }
 
 impl Window {
@@ -99,33 +98,21 @@ impl Window {
         Self {
             used: false,
             kind: Kind::Help,
-            x: 0,
-            y: 0,
-            w: 0,
-            h: 0,
+            r: Rect::new(0, 0, 0, 0),
             z: 0,
-            title: [0; 24],
-            title_len: 0,
             session: 0,
             minimized: false,
+            title: [0; 32],
+            title_len: 0,
         }
     }
-
     fn title_str(&self) -> &str {
-        core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("?")
+        core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("")
     }
-
-    fn cx(&self) -> usize {
-        self.x + 1
-    }
-    fn cy(&self) -> usize {
-        self.y + 1
-    }
-    fn cw(&self) -> usize {
-        self.w.saturating_sub(2)
-    }
-    fn ch(&self) -> usize {
-        self.h.saturating_sub(2)
+    fn set_title(&mut self, s: &str) {
+        let n = s.len().min(self.title.len());
+        self.title[..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.title_len = n;
     }
 }
 
@@ -135,10 +122,9 @@ struct Session {
     read_fd: i64,
     write_fd: i64,
     alive: bool,
-    grid: [u8; SESS_COLS * SESS_ROWS],
+    grid: [u8; TERM_COLS * TERM_ROWS],
     cx: usize,
     cy: usize,
-    lines: usize,
 }
 
 impl Session {
@@ -149,73 +135,54 @@ impl Session {
             read_fd: -1,
             write_fd: -1,
             alive: false,
-            grid: [b' '; SESS_COLS * SESS_ROWS],
+            grid: [b' '; TERM_COLS * TERM_ROWS],
             cx: 0,
             cy: 0,
-            lines: 1,
         }
     }
-
     fn clear(&mut self) {
-        self.grid = [b' '; SESS_COLS * SESS_ROWS];
+        self.grid = [b' '; TERM_COLS * TERM_ROWS];
         self.cx = 0;
         self.cy = 0;
-        self.lines = 1;
     }
-
     fn scroll(&mut self) {
-        self.grid.copy_within(SESS_COLS.., 0);
-        let last = (SESS_ROWS - 1) * SESS_COLS;
-        self.grid[last..last + SESS_COLS].fill(b' ');
-        self.cy = SESS_ROWS - 1;
+        self.grid.copy_within(TERM_COLS.., 0);
+        let last = (TERM_ROWS - 1) * TERM_COLS;
+        self.grid[last..last + TERM_COLS].fill(b' ');
+        self.cy = TERM_ROWS - 1;
     }
-
     fn put(&mut self, ch: u8) {
-        if self.cy >= SESS_ROWS {
+        if self.cy >= TERM_ROWS {
             self.scroll();
         }
-        self.grid[self.cy * SESS_COLS + self.cx] = ch;
+        self.grid[self.cy * TERM_COLS + self.cx] = ch;
         self.cx += 1;
-        if self.cx >= SESS_COLS {
-            self.cx = 0;
-            self.cy += 1;
-            if self.cy >= SESS_ROWS {
-                self.scroll();
-            }
+        if self.cx >= TERM_COLS {
+            self.newline();
         }
-        self.lines = self.cy + 1;
     }
-
     fn newline(&mut self) {
         self.cx = 0;
         self.cy += 1;
-        if self.cy >= SESS_ROWS {
+        if self.cy >= TERM_ROWS {
             self.scroll();
         }
-        self.lines = self.cy + 1;
     }
-
     fn backspace(&mut self) {
         if self.cx > 0 {
             self.cx -= 1;
-            self.grid[self.cy * SESS_COLS + self.cx] = b' ';
+            self.grid[self.cy * TERM_COLS + self.cx] = b' ';
         }
     }
-
-    /// Разбирает вывод дочернего процесса. Поддержаны перевод строки, возврат
-    /// каретки, забой и пропуск ESC-последовательностей.
     fn feed(&mut self, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
             match b {
                 b'\n' => self.newline(),
-                b'\r' => {
-                    self.cx = 0;
-                }
+                b'\r' => self.cx = 0,
                 0x08 => self.backspace(),
                 0x1B => {
-                    // ESC [ ... <финальный байт 0x40..0x7E> — пропускаем.
                     i += 1;
                     if i < bytes.len() && bytes[i] == b'[' {
                         i += 1;
@@ -225,7 +192,7 @@ impl Session {
                     }
                 }
                 0x07 => {}
-                b if b >= 0x20 => self.put(b),
+                b if b >= 0x20 && b < 0x7F => self.put(b),
                 _ => {}
             }
             i += 1;
@@ -237,7 +204,7 @@ struct Editor {
     buf: [u8; EDIT_CAP],
     len: usize,
     cursor: usize,
-    name: [u8; 40],
+    name: [u8; 48],
     name_len: usize,
     dirty: bool,
 }
@@ -248,16 +215,14 @@ impl Editor {
             buf: [0; EDIT_CAP],
             len: 0,
             cursor: 0,
-            name: [0; 40],
+            name: [0; 48],
             name_len: 0,
             dirty: false,
         }
     }
-
     fn name_str(&self) -> &str {
         core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
     }
-
     fn load(&mut self, path: &str) -> bool {
         let n = fread(path, &mut self.buf);
         if n < 0 {
@@ -265,23 +230,24 @@ impl Editor {
         }
         self.len = n as usize;
         self.cursor = self.len;
-        let bytes = path.as_bytes();
-        let take = bytes.len().min(self.name.len());
-        self.name[..take].copy_from_slice(&bytes[..take]);
+        let b = path.as_bytes();
+        let take = b.len().min(self.name.len());
+        self.name[..take].copy_from_slice(&b[..take]);
         self.name_len = take;
         self.dirty = false;
         true
     }
-
     fn save(&mut self) -> i64 {
         let path = self.name_str();
+        if path.is_empty() {
+            return -1;
+        }
         let n = fwrite(path, &self.buf[..self.len]);
         if n >= 0 {
             self.dirty = false;
         }
         n
     }
-
     fn insert(&mut self, ch: u8) {
         if self.len < self.buf.len() {
             self.buf.copy_within(self.cursor..self.len, self.cursor + 1);
@@ -291,7 +257,6 @@ impl Editor {
             self.dirty = true;
         }
     }
-
     fn backspace(&mut self) {
         if self.cursor > 0 {
             self.buf.copy_within(self.cursor..self.len, self.cursor - 1);
@@ -300,65 +265,59 @@ impl Editor {
             self.dirty = true;
         }
     }
-
+    fn line_bounds(&self, at: usize) -> (usize, usize) {
+        let mut s = at;
+        while s > 0 && self.buf[s - 1] != b'\n' {
+            s -= 1;
+        }
+        let mut e = at;
+        while e < self.len && self.buf[e] != b'\n' {
+            e += 1;
+        }
+        (s, e)
+    }
     fn left(&mut self) {
         if self.cursor > 0 {
             self.cursor -= 1;
         }
     }
-
     fn right(&mut self) {
         if self.cursor < self.len {
             self.cursor += 1;
         }
     }
-
-    fn line_bounds(&self, at: usize) -> (usize, usize) {
-        let mut start = at;
-        while start > 0 && self.buf[start - 1] != b'\n' {
-            start -= 1;
-        }
-        let mut end = at;
-        while end < self.len && self.buf[end] != b'\n' {
-            end += 1;
-        }
-        (start, end)
-    }
-
     fn up(&mut self) {
-        let (start, _) = self.line_bounds(self.cursor);
-        if start == 0 {
+        let (s, _) = self.line_bounds(self.cursor);
+        if s == 0 {
             return;
         }
-        let col = self.cursor - start;
-        let (prev_start, prev_end) = self.line_bounds(start - 1);
-        self.cursor = (prev_start + col).min(prev_end);
+        let col = self.cursor - s;
+        let (ps, pe) = self.line_bounds(s - 1);
+        self.cursor = (ps + col).min(pe);
     }
-
     fn down(&mut self) {
-        let (start, end) = self.line_bounds(self.cursor);
-        if end >= self.len {
+        let (s, e) = self.line_bounds(self.cursor);
+        if e >= self.len {
             return;
         }
-        let col = self.cursor - start;
-        let (next_start, next_end) = self.line_bounds(end + 1);
-        self.cursor = (next_start + col).min(next_end);
+        let col = self.cursor - s;
+        let (ns, ne) = self.line_bounds(e + 1);
+        self.cursor = (ns + col).min(ne);
     }
-
     fn row_col(&self) -> (usize, usize) {
-        let (start, _) = self.line_bounds(self.cursor);
-        let row = self.buf[..start].iter().filter(|b| **b == b'\n').count();
-        (row, self.cursor - start)
+        let (s, _) = self.line_bounds(self.cursor);
+        let row = self.buf[..s].iter().filter(|b| **b == b'\n').count();
+        (row, self.cursor - s)
     }
 }
 
 struct Files {
     text: [u8; LIST_CAP],
     len: usize,
-    starts: [u16; 48],
+    starts: [u16; 64],
     count: usize,
     sel: usize,
-    cwd: [u8; 40],
+    cwd: [u8; 64],
     cwd_len: usize,
 }
 
@@ -367,37 +326,39 @@ impl Files {
         Self {
             text: [0; LIST_CAP],
             len: 0,
-            starts: [0; 48],
+            starts: [0; 64],
             count: 0,
             sel: 0,
-            cwd: [0; 40],
+            cwd: [0; 64],
             cwd_len: 0,
         }
     }
-
     fn cwd_str(&self) -> &str {
         if self.cwd_len == 0 {
-            "/mnt"
+            "/"
         } else {
-            core::str::from_utf8(&self.cwd[..self.cwd_len]).unwrap_or("/mnt")
+            core::str::from_utf8(&self.cwd[..self.cwd_len]).unwrap_or("/")
         }
     }
-
+    fn set_cwd(&mut self, p: &str) {
+        let b = p.as_bytes();
+        let n = b.len().min(self.cwd.len());
+        self.cwd[..n].copy_from_slice(&b[..n]);
+        self.cwd_len = n;
+        self.sel = 0;
+    }
     fn refresh(&mut self) {
-        let mut path = [0u8; 40];
-        let len = self.cwd_len;
-        path[..len].copy_from_slice(&self.cwd[..len]);
-        let cwd = if len == 0 {
-            "/mnt"
+        let mut path = [0u8; 64];
+        let n = self.cwd_len;
+        path[..n].copy_from_slice(&self.cwd[..n]);
+        let cwd = if n == 0 {
+            "/"
         } else {
-            core::str::from_utf8(&path[..len]).unwrap_or("/mnt")
+            core::str::from_utf8(&path[..n]).unwrap_or("/")
         };
-        let n = list(cwd, &mut self.text);
-        self.len = if n > 0 { n as usize } else { 0 };
+        let r = list(cwd, &mut self.text);
+        self.len = if r > 0 { r as usize } else { 0 };
         self.count = 0;
-        if self.len == 0 {
-            return;
-        }
         let mut start = 0usize;
         for i in 0..self.len {
             if self.text[i] == b'\n' {
@@ -412,32 +373,17 @@ impl Files {
             self.sel = self.count.saturating_sub(1);
         }
     }
-
-    fn line(&self, index: usize) -> &[u8] {
-        if index >= self.count {
+    fn line(&self, i: usize) -> &[u8] {
+        if i >= self.count {
             return b"";
         }
-        let start = self.starts[index] as usize;
-        let end = if index + 1 < self.count {
-            self.starts[index + 1] as usize - 1
+        let s = self.starts[i] as usize;
+        let e = if i + 1 < self.count {
+            self.starts[i + 1] as usize - 1
         } else {
             self.len
         };
-        &self.text[start..end.min(self.len)]
-    }
-}
-
-/// Вспомогательный типаж: в no_std нет Vec, поэтому копируем в массив.
-trait LimitedCopy {
-    fn to_vec_limited(&self) -> [u8; 32];
-}
-
-impl LimitedCopy for [u8] {
-    fn to_vec_limited(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        let n = self.len().min(32);
-        out[..n].copy_from_slice(&self[..n]);
-        out
+        &self.text[s..e.min(self.len)]
     }
 }
 
@@ -455,39 +401,34 @@ impl Procs {
             sel: 0,
         }
     }
-
     fn refresh(&mut self) {
         let n = ps(&mut self.text);
         self.len = if n > 0 { n as usize } else { 0 };
     }
-
-    fn line(&self, index: usize) -> &[u8] {
-        let mut seen = 0usize;
-        let mut start = 0usize;
-        for i in 0..self.len {
-            if self.text[i] == b'\n' {
-                if seen == index {
-                    return &self.text[start..i];
+    fn line(&self, i: usize) -> &[u8] {
+        let mut seen = 0;
+        let mut start = 0;
+        for k in 0..self.len {
+            if self.text[k] == b'\n' {
+                if seen == i {
+                    return &self.text[start..k];
                 }
                 seen += 1;
-                start = i + 1;
+                start = k + 1;
             }
         }
-        if seen == index && start < self.len {
+        if seen == i && start < self.len {
             return &self.text[start..self.len];
         }
         b""
     }
-
     fn count(&self) -> usize {
-        self.text[..self.len].iter().filter(|b| **b == b'\n').count()
+        self.text[..self.len].iter().filter(|b| **b == b'\n').count() + 1
     }
-
-    /// PID из выбранной строки таблицы `ps`.
     fn selected_pid(&self) -> Option<u32> {
         let line = self.line(self.sel);
-        let text = core::str::from_utf8(line).ok()?;
-        let pid: u32 = text.split_whitespace().next()?.parse().ok()?;
+        let s = core::str::from_utf8(line).ok()?;
+        let pid: u32 = s.split_whitespace().next()?.parse().ok()?;
         if pid == 0 {
             None
         } else {
@@ -496,153 +437,82 @@ impl Procs {
     }
 }
 
-struct Screen {
-    cells: [Cell; W * H],
-    prev: [Cell; W * H],
-    dirty: u32,
-    blits: u32,
-    rows: u32,
-}
-
-impl Screen {
-    const fn new() -> Self {
-        Self {
-            cells: [cell(b' ', 0); W * H],
-            prev: [cell(b' ', 0); W * H],
-            dirty: ALL_ROWS,
-            blits: 0,
-            rows: 0,
-        }
-    }
-
-    fn clear(&mut self, attr: u16) {
-        for c in self.cells.iter_mut() {
-            *c = cell(b' ', attr);
-        }
-    }
-
-    fn put(&mut self, x: usize, y: usize, ch: u8, attr: u16) {
-        if x < W && y < H {
-            self.cells[y * W + x] = cell(ch, attr);
-        }
-    }
-
-    fn text(&mut self, x: usize, y: usize, s: &str, attr: u16) {
-        for (i, b) in s.bytes().enumerate() {
-            self.put(x + i, y, b, attr);
-        }
-    }
-
-    fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, ch: u8, attr: u16) {
-        for row in 0..h {
-            for col in 0..w {
-                self.put(x + col, y + row, ch, attr);
-            }
-        }
-    }
-
-    /// Рамка на обычных ASCII-символах.
-    fn frame(&mut self, x: usize, y: usize, w: usize, h: usize, attr: u16, focused: bool) {
-        if w < 2 || h < 2 {
-            return;
-        }
-        let corner = if focused { b'#' } else { b'+' };
-        for col in 0..w {
-            let ch = if col == 0 || col + 1 == w { corner } else { b'-' };
-            self.put(x + col, y, ch, attr);
-            self.put(x + col, y + h - 1, ch, attr);
-        }
-        for row in 1..h - 1 {
-            self.put(x, y + row, b'|', attr);
-            self.put(x + w - 1, y + row, b'|', attr);
-        }
-    }
-
-    /// Отправляет только изменившиеся строки. Возвращает число экранных вызовов.
-    fn flush(&mut self) -> u32 {
-        let mut calls = 0u32;
-        if self.dirty == ALL_ROWS {
-            screen_blit(0, 0, W, H, &self.cells);
-            self.prev.copy_from_slice(&self.cells);
-            self.dirty = 0;
-            self.blits += 1;
-            self.rows += H as u32;
-            return 1;
-        }
-        for row in 0..H {
-            if self.dirty & (1 << row) == 0 {
-                continue;
-            }
-            let base = row * W;
-            if self.cells[base..base + W] == self.prev[base..base + W] {
-                continue;
-            }
-            screen_blit(0, row, W, 1, &self.cells[base..base + W]);
-            self.prev[base..base + W].copy_from_slice(&self.cells[base..base + W]);
-            calls += 1;
-        }
-        self.dirty = 0;
-        self.blits += calls;
-        self.rows += calls;
-        calls
-    }
-
-    fn mark_all(&mut self) {
-        self.dirty = ALL_ROWS;
-    }
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum View {
+    Hub,
+    Desktop,
 }
 
 struct Metrics {
     startup_ms: u64,
-    polls: u64,
-    keys: u64,
     frames: u64,
-    screen_calls: u64,
-    rows_sent: u64,
-    bytes_out: u64,
+    full: u64,
+    partial: u64,
+    keys: u64,
+    last_latency_ms: u64,
+    pixels: u64,
+    draw_ms: u64,
+    t_bg: u64,
+    t_win: u64,
+    t_bar: u64,
+    t_term: u64,
+    t_files: u64,
+    t_editor: u64,
+    t_procs: u64,
 }
 
 impl Metrics {
     const fn new() -> Self {
         Self {
             startup_ms: 0,
-            polls: 0,
-            keys: 0,
             frames: 0,
-            screen_calls: 0,
-            rows_sent: 0,
-            bytes_out: 0,
+            full: 0,
+            partial: 0,
+            keys: 0,
+            last_latency_ms: 0,
+            pixels: 0,
+            draw_ms: 0,
+            t_bg: 0,
+            t_win: 0,
+            t_bar: 0,
+            t_term: 0,
+            t_files: 0,
+            t_editor: 0,
+            t_procs: 0,
         }
     }
 }
 
 struct Desktop {
-    screen: Screen,
     windows: [Window; MAX_WIN],
     sessions: [Session; MAX_SESS],
     focus: usize,
     next_z: u8,
-    menu: bool,
-    menu_sel: usize,
+    view: View,
+    launcher: bool,
+    launcher_sel: usize,
+    launcher_query: [u8; 24],
+    launcher_len: usize,
     files: Files,
     editor: Editor,
     procs: Procs,
-    /// 0 — нет вопроса, 1 — сохранить несохранённый документ.
     prompt: u8,
-    /// Режим окна: 0 — обычный, 1 — перемещение, 2 — изменение размера.
-    mode: u8,
     prompt_win: usize,
-    status: [u8; 64],
+    mode: u8,
+    status: [u8; 96],
     status_len: usize,
     metrics: Metrics,
-    theme_text: u16,
-    theme_bg: u16,
-    theme_bar: u16,
-    theme_accent: u16,
+    prev_idle: u64,
+    prev_total: u64,
+    cpu_permille: i64,
+    transparency: bool,
+    reduced_motion: bool,
+    last_clock: u32,
+    show_metrics: bool,
+    hub_selected: usize,
 }
 
 static mut DESKTOP: Desktop = Desktop {
-    screen: Screen::new(),
     windows: [Window::empty(); MAX_WIN],
     sessions: [
         Session::empty(),
@@ -652,216 +522,1087 @@ static mut DESKTOP: Desktop = Desktop {
     ],
     focus: MAX_WIN,
     next_z: 1,
-    menu: false,
-    menu_sel: 0,
+    view: View::Hub,
+    launcher: false,
+    launcher_sel: 0,
+    launcher_query: [0; 24],
+    launcher_len: 0,
     files: Files::empty(),
     editor: Editor::empty(),
     procs: Procs::empty(),
     prompt: 0,
-    mode: 0,
     prompt_win: MAX_WIN,
-    status: [0; 64],
+    mode: 0,
+    status: [0; 96],
     status_len: 0,
     metrics: Metrics::new(),
-    theme_text: 7,
-    theme_bg: 0,
-    theme_bar: 0x70,
-    theme_accent: 0x0B,
+    prev_idle: 0,
+    prev_total: 0,
+    cpu_permille: 0,
+    transparency: true,
+    reduced_motion: false,
+    last_clock: 0xFFFF_FFFF,
+    show_metrics: false,
+    hub_selected: 0,
 };
 
-impl Desktop {
-    fn init(&mut self) {
-        // Тема из system.toml: текст и фон рабочего стола.
-        self.theme_text = config::DESKTOP_TEXT as u16;
-        self.theme_bg = config::DESKTOP_BG as u16;
-        self.theme_bar =
-            (((config::DESKTOP_BAR_BG & 0x0F) as u16) << 4) | (config::DESKTOP_BAR_TEXT & 0x0F) as u16;
-        self.theme_accent = config::DESKTOP_ACCENT as u16;
+static mut CANVAS: Canvas = Canvas::new(core::ptr::null_mut(), 0, 0, 0);
 
-        screen_quiet(true);
-        self.files.refresh();
-        self.procs.refresh();
-        self.set_status("F1 help  F2 menu  Ctrl+T terminal");
+struct Ui<'a> {
+    cv: &'a mut Canvas,
+    fonts: &'a Fonts,
+    d: &'a mut Desktop,
+}
 
-        // Стартовые приложения из конфигурации.
-        let terminals = config::DESKTOP_STARTUP_TERMINALS.min(2) as usize;
-        for i in 0..terminals {
-            self.open_terminal();
-            if i == 0 {
-                self.open_window(Kind::Files, 2, 3, 34, 14);
+impl<'a> Ui<'a> {
+    // --- мелкие помощники -------------------------------------------------
+    fn mono(&self) -> Option<&Font<'static>> {
+        self.fonts.mono.as_ref()
+    }
+    fn sans(&self) -> Option<&Font<'static>> {
+        self.fonts.sans.as_ref()
+    }
+    fn sans30(&self) -> Option<&Font<'static>> {
+        self.fonts.sans30.as_ref()
+    }
+    fn display(&self) -> Option<&Font<'static>> {
+        self.fonts.display.as_ref()
+    }
+    fn text(&self, x: i32, y: i32, s: &str, c: u32) {
+        if let Some(f) = self.sans() {
+            f.draw(self.cv, x, y, s, c);
+        }
+    }
+    fn mono_text(&self, x: i32, y: i32, s: &str, c: u32) {
+        if let Some(f) = self.mono() {
+            f.draw(self.cv, x, y, s, c);
+        }
+    }
+    fn mono_right(&self, right: i32, y: i32, s: &str, c: u32) {
+        if let Some(f) = self.mono() {
+            f.draw_right(self.cv, right, y, s, c);
+        }
+    }
+    fn small(&self, x: i32, y: i32, s: &str, c: u32) {
+        if let Some(f) = self.mono() {
+            f.draw(self.cv, x, y, s, c);
+        }
+    }
+
+    fn acrylic(&mut self, r: Rect, alpha: u32, radius: i32) {
+        if self.d.transparency {
+            // Настоящее размытие подложки, а не просто полупрозрачная плашка.
+            self.cv.blur_rect(r, 8);
+            self.cv.fill_alpha(r, C_SURFACE, alpha);
+        } else {
+            self.cv.fill(r, C_BASE);
+        }
+        self.cv.round_rect(r, radius, C_QUIET);
+        // Слабый верхний блик.
+        self.cv.hline(r.x + radius, r.x + r.w - 1 - radius, r.y, C_HOVER);
+    }
+
+    // --- фон и верхняя панель --------------------------------------------
+    fn draw_background(&mut self) {
+        self.cv.clear(C_DEEP);
+        // Спокойное точечное поле: статичная сетка, не случайный шум.
+        let mut y = TOPBAR + 24;
+        while y < H {
+            let mut x = 24;
+            while x < W {
+                self.cv.put(x, y, C_GHOST);
+                x += 24;
             }
+            y += 24;
         }
-        if terminals == 0 {
-            self.open_window(Kind::Files, 2, 3, 40, 16);
+        // Очень тихий круг как намёк на объект, не мешая окнам.
+        self.cv.circle_outline(W - 260, H - 220, 170, 0x00151515);
+    }
+
+    fn draw_topbar(&mut self) {
+        self.cv.fill(Rect::new(0, 0, W, TOPBAR), C_BASE);
+        self.cv.hline(0, W, TOPBAR - 1, C_QUIET);
+        self.text(24, 13, "pizd", C_STRONG);
+        if let Some(f) = self.sans() {
+            let w = f.width("pizd");
+            self.mono_text(24 + w + 10, 15, "OS", C_MUTED);
+        }
+        if self.d.status_len > 0 {
+            let mut b = [0u8; 96];
+            let n = self.d.status_len.min(96);
+            b[..n].copy_from_slice(&self.d.status[..n]);
+            self.mono_text(120, 15, core::str::from_utf8(&b[..n]).unwrap_or(""), C_SECONDARY);
+        } else {
+            self.mono_text(120, 15, "F1 ХАБ   F2 МЕНЮ   F3 ФАЙЛЫ", C_SECONDARY);
+        }
+
+        // Правые индикаторы: реальные значения.
+        let info = sysinfo();
+        let mut buf = [0u8; 96];
+        let mut n = 0usize;
+        push_str(&mut buf, &mut n, "ПАМЯТЬ ");
+        push_num(&mut buf, &mut n, (info[SI_MEM_FREE_KB] / 1024) as i64);
+        push_str(&mut buf, &mut n, " МБ  ПРОЦ ");
+        push_num(&mut buf, &mut n, info[SI_PROCS] as i64);
+        self.mono_right(W - 120, 15, core::str::from_utf8(&buf[..n]).unwrap_or(""), C_SECONDARY);
+
+        let ms = time_ms();
+        let secs = ms / 1000;
+        let mut clk = [b'0'; 8];
+        clk[2] = b':';
+        clk[5] = b':';
+        clk[0] = b'0' + ((secs / 36000) % 10) as u8;
+        clk[1] = b'0' + ((secs / 3600) % 10) as u8;
+        clk[3] = b'0' + ((secs / 600) % 6) as u8;
+        clk[4] = b'0' + ((secs / 60) % 10) as u8;
+        clk[6] = b'0' + ((secs / 10) % 6) as u8;
+        clk[7] = b'0' + (secs % 10) as u8;
+        if let Ok(s) = core::str::from_utf8(&clk) {
+            self.mono_text(W - 96, 15, s, C_TEXT);
         }
     }
 
-    fn files_enter(&mut self) {
-        let name = self.files.line(self.files.sel).to_vec_limited();
-        if name.is_empty() {
-            return;
+    // --- главная сцена (Hub) ---------------------------------------------
+    fn draw_hub(&mut self) {
+        self.cv.clear(C_DEEP);
+        let info = sysinfo();
+
+        // Призрачное слово за сценой.
+        if let Some(f) = self.display() {
+            f.draw(self.cv, 32, 54, "СИСТЕМА", C_GHOST);
         }
-        let name_len = self.files.line(self.files.sel).len().min(32);
-        let is_dir = name_len > 0 && name[name_len - 1] == b'/';
-        if is_dir {
-            let mut path = [0u8; 40];
-            let mut n = self.files.cwd_len;
-            path[..n].copy_from_slice(&self.files.cwd[..n]);
-            let component = if name[0] == b'/' { 0 } else { 0 };
-            let _ = component;
-            if n + name_len <= path.len() {
-                path[n..n + name_len].copy_from_slice(&name[..name_len]);
-                n += name_len;
-                self.files.cwd[..n].copy_from_slice(&path[..n]);
-                self.files.cwd_len = n;
-                self.files.sel = 0;
-                self.files.refresh();
-                self.set_status("directory opened");
-            }
-            return;
+        // Крупное имя.
+        if let Some(f) = self.display() {
+            f.draw(self.cv, 52, 128, "pizd", C_STRONG);
         }
-        let mut path = [0u8; 40];
-        let mut n = self.files.cwd_len;
-        path[..n].copy_from_slice(&self.files.cwd[..n]);
-        if n + 1 + name_len <= path.len() {
-            path[n] = b'/';
-            n += 1;
-            path[n..n + name_len].copy_from_slice(&name[..name_len]);
-            n += name_len;
-            if let Ok(p) = core::str::from_utf8(&path[..n]) {
-                if self.editor.load(p) {
-                    self.open_window(Kind::Editor, 44, 5, 34, 16);
-                    self.set_status("loaded into editor");
-                } else {
-                    self.set_status("cannot read file");
-                }
-            }
+        if let Some(f) = self.sans30() {
+            f.draw(self.cv, 56, 236, "рабочая станция", C_SECONDARY);
+        }
+        self.text(58, 288, "Монохромный точечный рабочий стол.", C_MUTED);
+        self.text(58, 312, "Реальные процессы, файлы и измерения.", C_MUTED);
+
+        // Метка системы.
+        self.mono_text(58, 360, "@pizd-pc   ", C_SECONDARY);
+        let secs = info[SI_UPTIME_MS] / 1000;
+        let mut up = [0u8; 16];
+        let mut n = 0usize;
+        push_num(&mut up, &mut n, (secs / 60) as i64);
+        push_str(&mut up, &mut n, " мин ");
+        push_num(&mut up, &mut n, (secs % 60) as i64);
+        push_str(&mut up, &mut n, " с");
+        self.mono_text(150, 360, core::str::from_utf8(&up[..n]).unwrap_or(""), C_MUTED);
+
+        // Колонки телеметрии: только реальные значения.
+        let mut y = 404;
+        self.telemetry_line(58, y, "ПАМЯТЬ", (info[SI_MEM_FREE_KB] / 1024) as i64, "МБ свободно");
+        y += 90;
+        self.telemetry_line(58, y, "ПРОЦЕССЫ", info[SI_PROCS] as i64, "живых задач");
+        y += 90;
+        self.telemetry_line(58, y, "ПРОСТОЙ CPU", self.d.cpu_permille, "% процессора");
+
+        // Соединительные линии с точками на концах.
+        self.cv.line(360, 430, 760, 400, C_QUIET);
+        self.cv.dot(760, 400, 5, C_TEXT);
+        self.cv.line(360, 560, 720, 520, C_QUIET);
+        self.cv.dot(720, 520, 5, C_TEXT);
+
+        // Точечный объект.
+        dithered_object(self.cv, 930, 420, 300);
+
+        // Нижние технические данные.
+        self.mono_text(58, H - 96, "РАЗРЕШЕНИЕ", C_MUTED);
+        self.mono_right(430, H - 96, "1280×800 @ 32 бит", C_SECONDARY);
+        self.mono_text(58, H - 74, "КОМПОЗИТОР", C_MUTED);
+        self.mono_right(430, H - 74, "pizd software raster", C_SECONDARY);
+        self.mono_text(58, H - 52, "РЕЖИМ", C_MUTED);
+        self.mono_right(430, H - 52, "framebuffer, событийный", C_SECONDARY);
+
+        // Действия справа сверху.
+        self.action_button(W - 360, 64, 150, "ФАЙЛЫ");
+        self.action_button(W - 196, 64, 160, "НАСТРОЙКИ");
+
+        // Подсказка.
+        self.mono_text(58, H - 28, "Esc — рабочий стол   F2 — меню   Ctrl+Q — выход", C_MUTED);
+    }
+
+    fn telemetry_line(&mut self, x: i32, y: i32, label: &str, value: i64, unit: &str) {
+        self.mono_text(x, y, label, C_MUTED);
+        if let Some(f) = self.sans30() {
+            let mut b = [0u8; 24];
+            let mut n = 0usize;
+            push_num(&mut b, &mut n, value);
+            f.draw(self.cv, x, y + 14, core::str::from_utf8(&b[..n]).unwrap_or(""), C_TEXT);
+        }
+        self.mono_text(x, y + 54, unit, C_MUTED);
+    }
+
+    fn action_button(&mut self, x: i32, y: i32, w: i32, label: &str) {
+        let r = Rect::new(x, y, w, 34);
+        self.cv.round_rect(r, 4, C_CONTROL);
+        if let Some(f) = self.mono() {
+            f.draw_center(self.cv, x + w / 2, y + 10, label, C_TEXT);
         }
     }
 
-    fn set_status(&mut self, text: &str) {
-        let bytes = text.as_bytes();
-        let n = bytes.len().min(self.status.len());
-        self.status[..n].copy_from_slice(&bytes[..n]);
-        self.status_len = n;
-    }
-
-    fn status_str(&self) -> &str {
-        core::str::from_utf8(&self.status[..self.status_len]).unwrap_or("")
-    }
-
+    // --- окна -------------------------------------------------------------
     fn focused_index(&self) -> Option<usize> {
-        if self.focus < MAX_WIN && self.windows[self.focus].used {
-            Some(self.focus)
+        if self.d.focus < MAX_WIN && self.d.windows[self.d.focus].used {
+            Some(self.d.focus)
         } else {
             None
         }
     }
 
-    fn focused_kind(&self) -> Option<Kind> {
-        self.focused_index().map(|i| self.windows[i].kind)
-    }
-
-    fn raise(&mut self, index: usize) {
-        if index >= MAX_WIN || !self.windows[index].used {
+    fn raise(&mut self, i: usize) {
+        if i >= MAX_WIN || !self.d.windows[i].used {
             return;
         }
-        self.windows[index].z = self.next_z;
-        self.next_z = self.next_z.wrapping_add(1).max(1);
-        self.focus = index;
+        self.d.windows[i].z = self.d.next_z;
+        self.d.next_z = self.d.next_z.wrapping_add(1).max(1);
+        self.d.focus = i;
     }
 
-    fn open_window(&mut self, kind: Kind, x: usize, y: usize, w: usize, h: usize) -> usize {
-        // Уже открытое уникальное окно поднимаем, а не дублируем.
-        if matches!(kind, Kind::Files | Kind::Procs | Kind::Settings | Kind::Help | Kind::Editor) {
+    fn open_window(&mut self, kind: Kind, r: Rect) -> usize {
+        if matches!(
+            kind,
+            Kind::Files | Kind::Procs | Kind::Settings | Kind::Help | Kind::Editor
+        ) {
             for i in 0..MAX_WIN {
-                if self.windows[i].used && self.windows[i].kind == kind {
+                if self.d.windows[i].used && self.d.windows[i].kind == kind {
+                    self.d.windows[i].minimized = false;
                     self.raise(i);
                     return i;
                 }
             }
         }
         for i in 0..MAX_WIN {
-            if !self.windows[i].used {
-                let mut title = [0u8; 24];
-                let t = kind.title().as_bytes();
-                let n = t.len().min(24);
-                title[..n].copy_from_slice(&t[..n]);
-                self.windows[i] = Window {
-                    used: true,
-                    kind,
-                    x: x.min(W - 10),
-                    y: y.min(H - 5),
-                    w: w.min(W - x.min(W - 10)),
-                    h: h.min(H - y.min(H - 5)),
-                    z: self.next_z,
-                    title,
-                    title_len: n,
-                    session: MAX_SESS,
-                    minimized: false,
-                };
-                self.next_z = self.next_z.wrapping_add(1).max(1);
-                self.focus = i;
+            if !self.d.windows[i].used {
+                let mut w = Window::empty();
+                w.used = true;
+                w.kind = kind;
+                w.r = clamp_rect(r);
+                w.z = self.d.next_z;
+                w.session = MAX_SESS;
+                w.set_title(kind.title());
+                self.d.windows[i] = w;
+                self.d.next_z = self.d.next_z.wrapping_add(1).max(1);
+                self.d.focus = i;
                 return i;
             }
         }
         MAX_WIN
     }
 
-    fn close_window(&mut self, index: usize) {
-        if index >= MAX_WIN || !self.windows[index].used {
+    fn close_window(&mut self, i: usize) {
+        if i >= MAX_WIN || !self.d.windows[i].used {
             return;
         }
-        let kind = self.windows[index].kind;
+        let kind = self.d.windows[i].kind;
+        if kind == Kind::Editor && self.d.editor.dirty && self.d.prompt == 0 {
+            self.d.prompt = 1;
+            self.d.prompt_win = i;
+            return;
+        }
         if kind == Kind::Terminal {
-            let s = self.windows[index].session;
+            let s = self.d.windows[i].session;
             if s < MAX_SESS {
                 self.close_session(s);
             }
         }
-        if kind == Kind::Editor && self.editor.dirty && self.prompt == 0 {
-            self.prompt = 1;
-            self.prompt_win = index;
-            return;
-        }
-        self.windows[index] = Window::empty();
-        if self.focus == index {
-            self.focus = MAX_WIN;
+        self.d.windows[i] = Window::empty();
+        if self.d.focus == i {
+            self.d.focus = MAX_WIN;
             self.focus_next();
         }
-        self.screen.mark_all();
     }
 
     fn focus_next(&mut self) {
-        let start = if self.focus < MAX_WIN { self.focus + 1 } else { 0 };
+        let start = if self.d.focus < MAX_WIN {
+            self.d.focus + 1
+        } else {
+            0
+        };
         for step in 0..MAX_WIN {
             let i = (start + step) % MAX_WIN;
-            if self.windows[i].used {
-                self.focus = i;
+            if self.d.windows[i].used && !self.d.windows[i].minimized {
+                self.d.focus = i;
                 return;
             }
         }
-        self.focus = MAX_WIN;
+        self.d.focus = MAX_WIN;
     }
 
-    // --- терминальные сессии -------------------------------------------------
+    fn draw_windows(&mut self) {
+        let mut order = [0usize; MAX_WIN];
+        let mut count = 0;
+        for i in 0..MAX_WIN {
+            if self.d.windows[i].used && !self.d.windows[i].minimized {
+                order[count] = i;
+                count += 1;
+            }
+        }
+        for a in 0..count {
+            for b in a + 1..count {
+                if self.d.windows[order[b]].z < self.d.windows[order[a]].z {
+                    order.swap(a, b);
+                }
+            }
+        }
+        for k in 0..count {
+            let i = order[k];
+            let focused = self.d.focus == i;
+            self.draw_window(i, focused);
+        }
+    }
 
+    fn draw_window(&mut self, i: usize, focused: bool) {
+        let win = self.d.windows[i];
+        if !win.used || win.r.w < 120 || win.r.h < 80 {
+            return;
+        }
+        let tw = time_ms();
+        let r = win.r;
+        let border = if focused { C_CONTROL } else { 0x00484848 };
+        // Терминал и редактор по гайду почти непрозрачны (alpha 0.96–1.0,
+        // blur 0–6). Делаем их действительно непрозрачными: это и читаемее,
+        // и в разы дешевле — по ним идёт основной поток вывода.
+        // Пока весь композитор программный, окна непрозрачны: так кадр
+        // остаётся отзывчивым. Настоящее размытие оставлено меню, метрикам и
+        // модальным поверхностям — там оно заметно и не гоняется каждый кадр.
+        let opaque = true;
+        if opaque {
+            self.cv.fill(r, C_BASE);
+            self.cv.round_rect(r, 6, border);
+            self.cv.hline(r.x + 6, r.x + r.w - 7, r.y, C_HOVER);
+            self.cv.fill(Rect::new(r.x + 1, r.y + 1, r.w - 2, 34), C_RAISED);
+        } else {
+            self.cv.fill_alpha(Rect::new(r.x + 6, r.y + 8, r.w, r.h), 0x00000000, 90);
+            self.acrylic(r, 220, 6);
+            self.cv.round_rect(r, 6, border);
+            self.cv.fill_alpha(Rect::new(r.x + 1, r.y + 1, r.w - 2, 34), C_RAISED, 200);
+        }
+        self.cv.hline(r.x + 1, r.x + r.w - 2, r.y + 34, C_QUIET);
+        let t = win.title_str();
+        if let Some(f) = self.mono() {
+            f.draw(self.cv, r.x + 16, r.y + 11, t, if focused { C_STRONG } else { C_SECONDARY });
+        }
+        // Индикатор фокуса и закрытие.
+        self.cv.dot(r.x + 10, r.y + 17, 3, if focused { C_STRONG } else { C_QUIET });
+        if let Some(f) = self.mono() {
+            f.draw_right(self.cv, r.x + r.w - 14, r.y + 11, "×", C_MUTED);
+        }
+
+        let content = Rect::new(r.x + 1, r.y + 35, r.w - 2, r.h - 36);
+        if content.w <= 0 || content.h <= 0 {
+            return;
+        }
+        match win.kind {
+            Kind::Terminal => self.draw_terminal(win.session, content, focused),
+            Kind::Files => self.draw_files(content, focused),
+            Kind::Editor => self.draw_editor(content, focused),
+            Kind::Procs => self.draw_procs(content, focused),
+            Kind::Settings => self.draw_settings(content),
+            Kind::Help => self.draw_help(content),
+        }
+        let dt = time_ms().saturating_sub(tw);
+        match win.kind {
+            Kind::Terminal => self.d.metrics.t_term += dt,
+            Kind::Files => self.d.metrics.t_files += dt,
+            Kind::Editor => self.d.metrics.t_editor += dt,
+            Kind::Procs => self.d.metrics.t_procs += dt,
+            _ => {}
+        }
+    }
+
+    fn draw_terminal(&mut self, slot: usize, c: Rect, focused: bool) {
+        if slot >= MAX_SESS || !self.d.sessions[slot].used {
+            self.text(c.x + 16, c.y + 16, "(сессия закрыта)", C_MUTED);
+            return;
+        }
+        let (cw, lh) = self.cell_metrics();
+        if cw <= 0 || lh <= 0 {
+            return;
+        }
+        let cols = (c.w / cw) as usize;
+        let rows = (c.h / lh) as usize;
+        let cols = cols.min(TERM_COLS);
+        let rows = rows.min(TERM_ROWS);
+        let Some(f) = self.mono() else { return };
+        let s = &self.d.sessions[slot];
+        for row in 0..rows {
+            let y = c.y + row as i32 * lh;
+            for col in 0..cols {
+                let b = s.grid[row * TERM_COLS + col];
+                if b > b' ' && b < 0x7F {
+                    f.draw(self.cv, c.x + 10 + col as i32 * cw, y, unsafe {
+                        core::str::from_utf8_unchecked(core::slice::from_ref(&b))
+                    }, C_TEXT);
+                }
+            }
+        }
+        if focused && s.alive {
+            let cy = c.y + (s.cy.min(rows.saturating_sub(1))) as i32 * lh;
+            let cx = c.x + 10 + (s.cx.min(cols.saturating_sub(1))) as i32 * cw;
+            self.cv.fill(Rect::new(cx, cy + 2, cw, lh - 4), C_TEXT);
+        }
+    }
+
+    fn cell_metrics(&self) -> (i32, i32) {
+        let Some(f) = self.mono() else { return (0, 0) };
+        let cw = f.glyph(b'M' as u32).map(|g| g.advance).unwrap_or(8);
+        (cw, f.cell_h + 2)
+    }
+
+    fn draw_files(&mut self, c: Rect, _focused: bool) {
+        let cwd = self.d.files.cwd_str();
+        // Копируем путь, чтобы не держать заимствование.
+        let mut path = [0u8; 64];
+        let pl = cwd.len().min(64);
+        path[..pl].copy_from_slice(&cwd.as_bytes()[..pl]);
+        let cwd = core::str::from_utf8(&path[..pl]).unwrap_or("/");
+        self.mono_text(c.x + 12, c.y + 10, cwd, C_STRONG);
+        self.cv.hline(c.x + 12, c.x + c.w - 12, c.y + 30, C_QUIET);
+        let (_, lh) = self.cell_metrics();
+        if self.d.files.count == 0 {
+            self.text(c.x + 16, c.y + 48, "Каталог пуст.", C_MUTED);
+        }
+        let rows = ((c.h - 40) / lh).max(1) as usize;
+        let first = if self.d.files.sel >= rows {
+            self.d.files.sel + 1 - rows
+        } else {
+            0
+        };
+        for k in 0..rows {
+            let idx = first + k;
+            if idx >= self.d.files.count {
+                break;
+            }
+            let y = c.y + 40 + k as i32 * lh;
+            let selected = idx == self.d.files.sel;
+            if selected {
+                self.cv.fill_alpha(Rect::new(c.x + 6, y - 2, c.w - 12, lh), C_HOVER, 220);
+            }
+            let line = self.d.files.line(idx);
+            let mut buf = [0u8; 64];
+            let n = line.len().min(64);
+            buf[..n].copy_from_slice(&line[..n]);
+            let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
+            let col = if selected { C_STRONG } else { C_SECONDARY };
+            self.mono_text(c.x + 16, y, s, col);
+        }
+        self.mono_text(
+            c.x + 12,
+            c.y + c.h - 22,
+            "Enter открыть  r обновить  Backspace вверх",
+            C_MUTED,
+        );
+    }
+
+    fn draw_editor(&mut self, c: Rect, focused: bool) {
+        let name = {
+            let mut b = [0u8; 48];
+            let n = self.d.editor.name_len;
+            b[..n].copy_from_slice(&self.d.editor.name[..n]);
+            b
+        };
+        let nlen = self.d.editor.name_len;
+        let nm = core::str::from_utf8(&name[..nlen]).unwrap_or("(без имени)");
+        let marker = if self.d.editor.dirty { "* " } else { "  " };
+        self.mono_text(c.x + 12, c.y + 8, marker, C_STRONG);
+        self.mono_text(c.x + 28, c.y + 8, nm, C_SECONDARY);
+        self.cv.hline(c.x + 12, c.x + c.w - 12, c.y + 28, C_QUIET);
+        if self.d.editor.len == 0 {
+            self.text(c.x + 16, c.y + 50, "Пусто. Откройте файл (F3) или начните печатать.", C_MUTED);
+        }
+        let (cw, lh) = self.cell_metrics();
+        let rows = ((c.h - 40) / lh).max(1) as usize;
+        let (crow, ccol) = self.d.editor.row_col();
+        let first = if crow >= rows { crow + 1 - rows } else { 0 };
+        let mut line = 0usize;
+        let mut col = 0usize;
+        for k in 0..self.d.editor.len {
+            let b = self.d.editor.buf[k];
+            if line >= first && line - first < rows {
+                let y = c.y + 38 + (line - first) as i32 * lh;
+                if b == b'\n' {
+                    line += 1;
+                    col = 0;
+                    continue;
+                }
+                if col < (c.w / cw) as usize && b >= 0x20 {
+                    if let Some(f) = self.mono() {
+                        f.draw(self.cv, c.x + 12 + col as i32 * cw, y, unsafe {
+                            core::str::from_utf8_unchecked(core::slice::from_ref(&b))
+                        }, C_TEXT);
+                    }
+                    col += 1;
+                }
+            } else if b == b'\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        if focused {
+            let y = c.y + 38 + crow.saturating_sub(first) as i32 * lh;
+            let x = c.x + 12 + ccol.min((c.w / cw) as usize - 1) as i32 * cw;
+            self.cv.fill(Rect::new(x, y + 2, cw, lh - 4), C_TEXT);
+        }
+        self.mono_text(c.x + 12, c.y + c.h - 22, "Ctrl+S сохранить", C_MUTED);
+    }
+
+    fn draw_procs(&mut self, c: Rect, _focused: bool) {
+        let (_, lh) = self.cell_metrics();
+        let rows = ((c.h - 30) / lh).max(1) as usize;
+        let first = if self.d.procs.sel >= rows {
+            self.d.procs.sel + 1 - rows
+        } else {
+            0
+        };
+        for k in 0..rows {
+            let idx = first + k;
+            let line = self.d.procs.line(idx);
+            if line.is_empty() {
+                break;
+            }
+            let y = c.y + 14 + k as i32 * lh;
+            if idx == self.d.procs.sel {
+                self.cv.fill_alpha(Rect::new(c.x + 6, y - 2, c.w - 12, lh), C_HOVER, 220);
+            }
+            let mut b = [0u8; 80];
+            let n = line.len().min(80);
+            b[..n].copy_from_slice(&line[..n]);
+            let s = core::str::from_utf8(&b[..n]).unwrap_or("");
+            self.mono_text(c.x + 14, y, s, if idx == 0 { C_MUTED } else { C_SECONDARY });
+        }
+        self.mono_text(c.x + 12, c.y + c.h - 22, "k завершить  r обновить", C_MUTED);
+    }
+
+    fn draw_settings(&mut self, c: Rect) {
+        let lines = [
+            "Тема — в system.toml:",
+            "  desktop.theme_text / background",
+            "  desktop.theme_bar_text / background",
+            "  desktop.theme_accent",
+            "  desktop.startup_terminals",
+            "  desktop.autostart",
+            "",
+            "Сеансовые переключатели (не пишутся в конфиг):",
+            "  t — прозрачность и размытие",
+            "  m — уменьшить движение",
+            "",
+            "Состояние окон и буферов живёт только",
+            "в этом процессе и не сохраняется.",
+        ];
+        let mut y = c.y + 12;
+        for s in lines.iter() {
+            self.text(c.x + 16, y, s, if s.starts_with("  ") { C_SECONDARY } else { C_TEXT });
+            y += 22;
+        }
+        let alpha = if self.d.transparency { "вкл" } else { "выкл" };
+        let motion = if self.d.reduced_motion { "меньше" } else { "обычное" };
+        let mut b = [0u8; 64];
+        let mut n = 0usize;
+        push_str(&mut b, &mut n, "Прозрачность: ");
+        push_str(&mut b, &mut n, alpha);
+        push_str(&mut b, &mut n, "   Движение: ");
+        push_str(&mut b, &mut n, motion);
+        self.mono_text(c.x + 16, c.y + c.h - 22, core::str::from_utf8(&b[..n]).unwrap_or(""), C_MUTED);
+    }
+
+    fn draw_help(&mut self, c: Rect) {
+        let rows = [
+            ("F1", "хаб / главная сцена"),
+            ("F2", "меню приложений"),
+            ("F3", "файлы"),
+            ("F4", "редактор"),
+            ("F5", "процессы"),
+            ("F6", "настройки"),
+            ("F7 / F8", "перемещение / размер"),
+            ("F9", "свернуть"),
+            ("Ctrl+N", "новый терминал"),
+            ("Ctrl+W", "закрыть окно"),
+            ("Ctrl+S", "сохранить файл"),
+            ("Ctrl+Y", "метрики"),
+            ("Tab", "следующее окно"),
+            ("Ctrl+Q", "выход в оболочку"),
+        ];
+        let mut y = c.y + 12;
+        for (k, v) in rows.iter() {
+            self.mono_text(c.x + 16, y, k, C_STRONG);
+            self.text(c.x + 120, y, v, C_SECONDARY);
+            y += 22;
+        }
+    }
+
+    // --- launcher, prompt, metrics ---------------------------------------
+    fn draw_launcher(&mut self) {
+        let w = 520;
+        let h = 380;
+        let x = (W - w) / 2;
+        let y = 120;
+        let r = Rect::new(x, y, w, h);
+        self.cv.blur_rect(r, 12);
+        self.cv.fill_alpha(r, C_SURFACE, 235);
+        self.cv.round_rect(r, 6, C_CONTROL);
+        self.mono_text(x + 20, y + 16, "МЕНЮ", C_MUTED);
+        // Поиск.
+        let q = {
+            let mut b = [0u8; 24];
+            let n = self.d.launcher_len;
+            b[..n].copy_from_slice(&self.d.launcher_query[..n]);
+            b
+        };
+        let qn = self.d.launcher_len;
+        let qs = core::str::from_utf8(&q[..qn]).unwrap_or("");
+        self.cv.fill(Rect::new(x + 20, y + 44, w - 40, 32), C_BASE);
+        self.cv.round_rect(Rect::new(x + 20, y + 44, w - 40, 32), 4, C_QUIET);
+        let shown = if qn == 0 { "поиск…" } else { qs };
+        self.mono_text(x + 30, y + 52, shown, if qn == 0 { C_MUTED } else { C_TEXT });
+        let filtered = self.launcher_filter();
+        let mut yy = y + 96;
+        for (k, (item, _)) in LAUNCH_ITEMS.iter().enumerate() {
+            if !filtered[k] {
+                continue;
+            }
+            let sel = k == self.d.launcher_sel;
+            if sel {
+                self.cv.fill_alpha(Rect::new(x + 14, yy - 3, w - 28, 30), C_HOVER, 230);
+            }
+            self.mono_text(x + 28, yy + 4, item, if sel { C_STRONG } else { C_SECONDARY });
+            yy += 34;
+        }
+        self.mono_text(x + 20, y + h - 28, "Enter открыть   Esc закрыть", C_MUTED);
+    }
+
+    fn launcher_filter(&self) -> [bool; 7] {
+        let mut out = [true; 7];
+        let qn = self.d.launcher_len;
+        if qn == 0 {
+            return out;
+        }
+        let q = &self.d.launcher_query[..qn];
+        for (i, (label, ascii)) in LAUNCH_ITEMS.iter().enumerate() {
+            out[i] = contains_ci(label, q) || contains_ci(ascii, q);
+        }
+        out
+    }
+
+    fn draw_prompt(&mut self) {
+        let w = 460;
+        let h = 150;
+        let x = (W - w) / 2;
+        let y = (H - h) / 2;
+        let r = Rect::new(x, y, w, h);
+        self.cv.blur_rect(r, 10);
+        self.cv.fill_alpha(r, C_SURFACE, 245);
+        self.cv.round_rect(r, 6, C_CONTROL);
+        self.text(x + 24, y + 22, "Несохранённый документ", C_STRONG);
+        self.text(x + 24, y + 56, "Сохранить изменения перед закрытием?", C_SECONDARY);
+        self.mono_text(x + 24, y + 96, "y сохранить   n отменить   Esc назад", C_MUTED);
+    }
+
+    fn draw_metrics(&mut self) {
+        let info = sysinfo();
+        let w = 460;
+        let h = 290;
+        let x = W - w - 24;
+        let y = TOPBAR + 16;
+        let r = Rect::new(x, y, w, h);
+        self.cv.blur_rect(r, 8);
+        self.cv.fill_alpha(r, C_SURFACE, 240);
+        self.cv.round_rect(r, 6, C_CONTROL);
+        let mut lines = [([0u8; 64], 0usize); 8];
+        let mut k = 0usize;
+        add_line(&mut lines, &mut k, "старт ", self.d.metrics.startup_ms as i64, " мс");
+        add_line(&mut lines, &mut k, "кадров ", self.d.metrics.frames as i64, "");
+        add_line(&mut lines, &mut k, "полных ", self.d.metrics.full as i64, "");
+        add_line(&mut lines, &mut k, "частичных ", self.d.metrics.partial as i64, "");
+        add_line(&mut lines, &mut k, "ввод ", self.d.metrics.last_latency_ms as i64, " мс");
+        add_line(&mut lines, &mut k, "кадр ", self.d.metrics.draw_ms as i64, " мс");
+        add_line(&mut lines, &mut k, "простой CPU ", self.d.cpu_permille, " %");
+        add_line(&mut lines, &mut k, "куча ", info[SI_HEAP_USED] as i64, " Б");
+        self.mono_text(x + 18, y + 14, "МЕТРИКИ", C_STRONG);
+        for i in 0..k {
+            let (b, n) = lines[i];
+            self.mono_text(
+                x + 18,
+                y + 42 + i as i32 * 22,
+                core::str::from_utf8(&b[..n]).unwrap_or(""),
+                C_SECONDARY,
+            );
+        }
+        self.mono_text(x + 18, y + h - 24, "Ctrl+Y закрыть", C_MUTED);
+    }
+
+    // --- общий кадр -------------------------------------------------------
+    fn draw(&mut self, full: bool) {
+        self.d.metrics.t_term = 0;
+        self.d.metrics.t_files = 0;
+        self.d.metrics.t_editor = 0;
+        self.d.metrics.t_procs = 0;
+        let t0 = time_ms();
+        match self.d.view {
+            View::Hub => self.draw_hub(),
+            View::Desktop => {
+                self.draw_background();
+            }
+        }
+        let t1 = time_ms();
+        if self.d.view == View::Desktop {
+            self.draw_windows();
+        }
+        let t2 = time_ms();
+        if self.d.view == View::Desktop {
+            if let Some(i) = self.focused_index() {
+                self.status_from_window(i);
+            } else {
+                self.d.status_len = 0;
+            }
+        } else {
+            self.d.status_len = 0;
+        }
+        self.draw_topbar();
+        self.d.metrics.t_bg = t1.saturating_sub(t0);
+        self.d.metrics.t_win = t2.saturating_sub(t1);
+        self.d.metrics.t_bar = time_ms().saturating_sub(t2);
+        if self.d.launcher {
+            self.draw_launcher();
+        }
+        if self.d.prompt != 0 {
+            self.draw_prompt();
+        }
+        if self.d.show_metrics {
+            self.draw_metrics();
+        }
+        self.d.metrics.frames += 1;
+        if full {
+            self.d.metrics.full += 1;
+        } else {
+            self.d.metrics.partial += 1;
+        }
+    }
+
+    /// Текстовый снимок состояния в последовательный порт. Нужен автотестам:
+    /// экран теперь пиксельный, и читать его как VGA-текст нельзя.
+    fn dump(&self) {
+        let mut b = [0u8; 1400];
+        let mut n = 0usize;
+        push_str(&mut b, &mut n, "view=");
+        push_str(&mut b, &mut n, if self.d.view == View::Hub { "hub" } else { "desktop" });
+        push_str(&mut b, &mut n, "\n");
+        push_str(&mut b, &mut n, "focus=");
+        push_num(&mut b, &mut n, if self.d.focus < MAX_WIN { self.d.focus as i64 } else { -1 });
+        push_str(&mut b, &mut n, "\nlauncher=");
+        push_num(&mut b, &mut n, if self.d.launcher { 1 } else { 0 });
+        push_str(&mut b, &mut n, "\nmetrics_shown=");
+        push_num(&mut b, &mut n, if self.d.show_metrics { 1 } else { 0 });
+        push_str(&mut b, &mut n, "\n");
+        for i in 0..MAX_WIN {
+            let w = self.d.windows[i];
+            if !w.used {
+                continue;
+            }
+            push_str(&mut b, &mut n, "win=");
+            push_str(
+                &mut b,
+                &mut n,
+                match w.kind {
+                    Kind::Terminal => "terminal",
+                    Kind::Files => "files",
+                    Kind::Editor => "editor",
+                    Kind::Procs => "procs",
+                    Kind::Settings => "settings",
+                    Kind::Help => "help",
+                },
+            );
+            if w.kind == Kind::Terminal {
+                push_str(&mut b, &mut n, ":sess=");
+                push_num(&mut b, &mut n, w.session as i64 + 1);
+            }
+            push_str(&mut b, &mut n, ":min=");
+            push_num(&mut b, &mut n, if w.minimized { 1 } else { 0 });
+            push_str(&mut b, &mut n, "\n");
+        }
+        for i in 0..MAX_SESS {
+            let s = &self.d.sessions[i];
+            if !s.used {
+                continue;
+            }
+            push_str(&mut b, &mut n, "sess=");
+            push_num(&mut b, &mut n, i as i64 + 1);
+            push_str(&mut b, &mut n, ":alive=");
+            push_num(&mut b, &mut n, if s.alive { 1 } else { 0 });
+            push_str(&mut b, &mut n, ":text=");
+            // Последние несколько непустых строк сетки: по ним тест видит
+            // реальный вывод дочернего процесса, а не только факт жизни.
+            let mut rows = [0usize; 6];
+            let mut rc = 0usize;
+            let mut r = TERM_ROWS;
+            while r > 0 && rc < 6 {
+                r -= 1;
+                let start = r * TERM_COLS;
+                if s.grid[start..start + TERM_COLS].iter().any(|c| *c != b' ') {
+                    rows[rc] = r;
+                    rc += 1;
+                }
+            }
+            for k in (0..rc).rev() {
+                let row = rows[k];
+                let mut line = [b' '; TERM_COLS];
+                let mut end = 0usize;
+                for col in 0..TERM_COLS {
+                    let c = s.grid[row * TERM_COLS + col];
+                    line[col] = if (0x20..0x7F).contains(&c) { c } else { b' ' };
+                    if c != b' ' {
+                        end = col + 1;
+                    }
+                }
+                if k != rc - 1 {
+                    push_str(&mut b, &mut n, " | ");
+                }
+                for col in 0..end {
+                    if n < b.len() {
+                        b[n] = line[col];
+                        n += 1;
+                    }
+                }
+            }
+            push_str(&mut b, &mut n, "\n");
+        }
+        push_str(&mut b, &mut n, "editor=");
+        let en = self.d.editor.name_len.min(48);
+        for k in 0..en {
+            if n < b.len() {
+                b[n] = self.d.editor.name[k];
+                n += 1;
+            }
+        }
+        push_str(&mut b, &mut n, " dirty=");
+        push_num(&mut b, &mut n, if self.d.editor.dirty { 1 } else { 0 });
+        push_str(&mut b, &mut n, "\nmetrics frames=");
+        push_num(&mut b, &mut n, self.d.metrics.frames as i64);
+        push_str(&mut b, &mut n, " full=");
+        push_num(&mut b, &mut n, self.d.metrics.full as i64);
+        push_str(&mut b, &mut n, " draw_ms=");
+        push_num(&mut b, &mut n, self.d.metrics.draw_ms as i64);
+        push_str(&mut b, &mut n, " bg=");
+        push_num(&mut b, &mut n, self.d.metrics.t_bg as i64);
+        push_str(&mut b, &mut n, " win=");
+        push_num(&mut b, &mut n, self.d.metrics.t_win as i64);
+        push_str(&mut b, &mut n, " bar=");
+        push_num(&mut b, &mut n, self.d.metrics.t_bar as i64);
+        push_str(&mut b, &mut n, " term=");
+        push_num(&mut b, &mut n, self.d.metrics.t_term as i64);
+        push_str(&mut b, &mut n, " files=");
+        push_num(&mut b, &mut n, self.d.metrics.t_files as i64);
+        push_str(&mut b, &mut n, " editor=");
+        push_num(&mut b, &mut n, self.d.metrics.t_editor as i64);
+        push_str(&mut b, &mut n, " procs=");
+        push_num(&mut b, &mut n, self.d.metrics.t_procs as i64);
+        push_str(&mut b, &mut n, "\n[desktop-dump]\n");
+        write(1, &b[..n]);
+    }
+
+    fn status_from_window(&mut self, i: usize) {
+        let win = self.d.windows[i];
+        let mut b = [0u8; 96];
+        let mut n = 0usize;
+        match win.kind {
+            Kind::Terminal => {
+                push_str(&mut b, &mut n, "Терминал ");
+                push_num(&mut b, &mut n, win.session as i64 + 1);
+                push_str(&mut b, &mut n, ": ввод идёт в процесс");
+            }
+            Kind::Files => push_str(&mut b, &mut n, "Файлы: Enter открыть, r обновить"),
+            Kind::Editor => push_str(&mut b, &mut n, "Редактор: Ctrl+S сохранить"),
+            Kind::Procs => push_str(&mut b, &mut n, "Процессы: k завершить"),
+            Kind::Settings => push_str(&mut b, &mut n, "Настройки: t прозрачность"),
+            Kind::Help => push_str(&mut b, &mut n, "Справка"),
+        }
+        self.d.status_len = n.min(b.len());
+        self.d.status[..self.d.status_len].copy_from_slice(&b[..self.d.status_len]);
+    }
+}
+
+fn clamp_rect(r: Rect) -> Rect {
+    let w = r.w.min(W - 40).max(200);
+    let h = r.h.min(H - TOPBAR - 40).max(120);
+    let x = r.x.max(12).min(W - w - 12);
+    let y = r.y.max(TOPBAR + 12).min(H - h - 12);
+    Rect::new(x, y, w, h)
+}
+
+// --- утилиты строк --------------------------------------------------------
+
+const LAUNCH_ITEMS: [(&str, &str); 7] = [
+    ("Хаб", "hub"),
+    ("Терминал", "terminal"),
+    ("Файлы", "files"),
+    ("Редактор", "editor"),
+    ("Процессы", "procs"),
+    ("Настройки", "settings"),
+    ("Справка", "help"),
+];
+
+fn lower_ascii(b: u8) -> u8 {
+    if b.is_ascii_uppercase() {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn contains_ci(hay: &str, q: &[u8]) -> bool {
+    let h = hay.as_bytes();
+    if q.is_empty() {
+        return true;
+    }
+    if q.len() > h.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - q.len()) {
+        let mut ok = true;
+        for j in 0..q.len() {
+            if lower_ascii(h[i + j]) != lower_ascii(q[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_line(
+    lines: &mut [([u8; 64], usize); 8],
+    k: &mut usize,
+    label: &str,
+    v: i64,
+    units: &str,
+) {
+    let mut b = [0u8; 64];
+    let mut n = 0usize;
+    push_str(&mut b, &mut n, label);
+    push_num(&mut b, &mut n, v);
+    push_str(&mut b, &mut n, units);
+    if *k < lines.len() {
+        lines[*k] = (b, n);
+        *k += 1;
+    }
+}
+
+fn push_str(buf: &mut [u8], n: &mut usize, s: &str) {
+    for b in s.bytes() {
+        if *n < buf.len() {
+            buf[*n] = b;
+            *n += 1;
+        }
+    }
+}
+
+fn push_num(buf: &mut [u8], n: &mut usize, mut v: i64) {
+    let mut tmp = [0u8; 24];
+    let mut i = tmp.len();
+    if v == 0 {
+        i -= 1;
+        tmp[i] = b'0';
+    }
+    while v > 0 && i > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    for b in &tmp[i..] {
+        if *n < buf.len() {
+            buf[*n] = *b;
+            *n += 1;
+        }
+    }
+}
+
+// --- точечный объект ------------------------------------------------------
+
+fn dithered_object(cv: &Canvas, cx: i32, cy: i32, r: i32) {
+    const BAYER: [[u32; 4]; 4] = [
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ];
+    let x0 = (cx - r).max(0);
+    let x1 = (cx + r).min(cv.w - 1);
+    let y0 = (cy - r).max(0);
+    let y1 = (cy + r).min(cv.h - 1);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x - cx;
+            let dy = y - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 > r * r {
+                continue;
+            }
+            let d = isqrt(d2 as u32) as i32;
+            let nx = dx as f32 / r as f32;
+            let ny = dy as f32 / r as f32;
+            let mut light = 0.70 - 0.40 * nx + 0.22 * (-ny);
+            let radial = d as f32 / r as f32;
+            light *= 1.0 - radial * radial * radial * 0.6;
+            if radial > 0.93 {
+                light *= (1.0 - radial) / 0.07;
+            }
+            let v = (light.clamp(0.0, 1.0) * 255.0) as u32;
+            let b = BAYER[(y & 3) as usize][(x & 3) as usize] * 16;
+            if v > b {
+                let c = if v > 175 {
+                    C_STRONG
+                } else if v > 90 {
+                    C_SECONDARY
+                } else {
+                    C_MUTED
+                };
+                cv.put(x, y, c);
+                if v > 215 {
+                    cv.put(x + 1, y, c);
+                    cv.put(x, y + 1, c);
+                }
+            }
+        }
+    }
+}
+
+fn isqrt(v: u32) -> u32 {
+    if v == 0 {
+        return 0;
+    }
+    let mut x = v;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + v / x) / 2;
+    }
+    x
+}
+
+// --- сессии ---------------------------------------------------------------
+
+impl<'a> Ui<'a> {
     fn open_terminal(&mut self) -> Option<usize> {
-        let slot = (0..MAX_SESS).find(|i| !self.sessions[*i].used)?;
+        let slot = (0..MAX_SESS).find(|i| !self.d.sessions[*i].used)?;
         let (out_r, out_w) = pipe();
         if out_r < 0 || out_w < 0 {
-            self.set_status("pipe failed");
+            self.d.status_len = 0;
             return None;
         }
         let (in_r, in_w) = pipe();
         if in_r < 0 || in_w < 0 {
-            self.set_status("pipe failed");
             return None;
         }
-
         let pid = fork();
         if pid == 0 {
-            // Дочерний процесс: stdin и stdout — каналы, затем запуск оболочки.
             dup2(in_r as u64, 0);
             dup2(out_w as u64, 1);
             dup2(out_w as u64, 2);
@@ -877,36 +1618,36 @@ impl Desktop {
         if pid < 0 {
             close(out_r as u64);
             close(in_w as u64);
-            self.set_status("fork failed");
             return None;
         }
+        self.d.sessions[slot] = Session::empty();
+        self.d.sessions[slot].used = true;
+        self.d.sessions[slot].pid = pid as u32;
+        self.d.sessions[slot].read_fd = out_r;
+        self.d.sessions[slot].write_fd = in_w;
+        self.d.sessions[slot].alive = true;
+        self.d.sessions[slot].clear();
 
-        self.sessions[slot] = Session::empty();
-        self.sessions[slot].used = true;
-        self.sessions[slot].pid = pid as u32;
-        self.sessions[slot].read_fd = out_r;
-        self.sessions[slot].write_fd = in_w;
-        self.sessions[slot].alive = true;
-        self.sessions[slot].clear();
-
-        let index = self.open_window(Kind::Terminal, 4 + slot * 2, 2 + slot, 46, 18);
-        if index < MAX_WIN {
-            self.windows[index].session = slot;
-            let mut title = [0u8; 24];
-            let text = b"Terminal ";
-            title[..text.len()].copy_from_slice(text);
-            title[text.len()] = b'1' + slot as u8;
-            self.windows[index].title = title;
-            self.windows[index].title_len = text.len() + 1;
+        let x = 90 + slot as i32 * 40;
+        let y = TOPBAR + 40 + slot as i32 * 30;
+        let i = self.open_window(Kind::Terminal, Rect::new(x, y, 760, 470));
+        if i < MAX_WIN {
+            self.d.windows[i].session = slot;
+            let mut t = [0u8; 32];
+            let mut n = 0usize;
+            push_str(&mut t, &mut n, "Терминал ");
+            push_num(&mut t, &mut n, slot as i64 + 1);
+            let s = core::str::from_utf8(&t[..n]).unwrap_or("Терминал");
+            self.d.windows[i].set_title(s);
         }
         Some(slot)
     }
 
     fn close_session(&mut self, slot: usize) {
-        if slot >= MAX_SESS || !self.sessions[slot].used {
+        if slot >= MAX_SESS || !self.d.sessions[slot].used {
             return;
         }
-        let s = &mut self.sessions[slot];
+        let s = &mut self.d.sessions[slot];
         if s.write_fd >= 0 {
             close(s.write_fd as u64);
         }
@@ -920,769 +1661,562 @@ impl Desktop {
     }
 
     fn drain(&mut self, slot: usize) {
-        if slot >= MAX_SESS || !self.sessions[slot].used {
+        if slot >= MAX_SESS || !self.d.sessions[slot].used {
             return;
         }
         let mut buf = [0u8; 256];
         let mut rounds = 0;
         loop {
-            let fd = self.sessions[slot].read_fd;
+            let fd = self.d.sessions[slot].read_fd;
             if fd < 0 {
                 break;
             }
             let entries = [(POLL_PIPE_READ, fd as u32)];
-            let ready = poll(&entries, 0);
-            if ready == 0 {
+            if poll(&entries, 0) == 0 {
                 break;
             }
             let n = read(fd as u64, &mut buf);
-            if n < 0 {
-                self.sessions[slot].alive = false;
+            if n <= 0 {
+                self.d.sessions[slot].alive = false;
                 break;
             }
-            if n == 0 {
-                self.sessions[slot].alive = false;
-                break;
-            }
-            self.metrics.bytes_out += n as u64;
-            self.sessions[slot].feed(&buf[..n as usize]);
+            self.d.sessions[slot].feed(&buf[..n as usize]);
             rounds += 1;
-            if rounds >= 32 {
+            if rounds >= 64 {
                 break;
             }
         }
-        self.screen.mark_all();
     }
 
-    fn send_to_session(&mut self, slot: usize, bytes: &[u8]) {
-        if slot >= MAX_SESS || !self.sessions[slot].used {
+    fn send_session(&mut self, slot: usize, bytes: &[u8]) {
+        if slot >= MAX_SESS || !self.d.sessions[slot].used {
             return;
         }
-        let fd = self.sessions[slot].write_fd;
-        if fd < 0 || !self.sessions[slot].alive {
+        let fd = self.d.sessions[slot].write_fd;
+        if fd < 0 || !self.d.sessions[slot].alive {
             return;
         }
         let _ = write(fd as u64, bytes);
     }
+}
 
-    // --- отрисовка -----------------------------------------------------------
+// --- файлы ----------------------------------------------------------------
 
-    fn draw(&mut self) {
-        let bg = (self.theme_bg << 4) | self.theme_text;
-        self.screen.clear(bg);
-        self.screen.text(1, 0, "pizd OS desktop", self.theme_bar);
-        self.screen.fill(0, 0, W, 1, b' ', self.theme_bar);
-        self.screen.text(1, 0, "pizd", self.theme_accent);
-        self.screen.text(9, 0, "F2 menu  F1 help", self.theme_bar);
-
-        // Окна по возрастанию z.
-        let mut order = [0usize; MAX_WIN];
-        let mut count = 0;
-        for i in 0..MAX_WIN {
-            if self.windows[i].used && !self.windows[i].minimized {
-                order[count] = i;
-                count += 1;
-            }
-        }
-        for a in 0..count {
-            for b in a + 1..count {
-                if self.windows[order[b]].z < self.windows[order[a]].z {
-                    order.swap(a, b);
-                }
-            }
-        }
-        for k in 0..count {
-            let index = order[k];
-            let focused = self.focus == index;
-            self.draw_window(index, focused);
-        }
-
-        self.draw_taskbar();
-        if self.menu {
-            self.draw_menu();
-        }
-        if self.prompt != 0 {
-            self.draw_prompt();
-        }
-    }
-
-    fn draw_window(&mut self, index: usize, focused: bool) {
-        let win = self.windows[index];
-        if !win.used || win.w < 4 || win.h < 3 {
+impl<'a> Ui<'a> {
+    fn files_enter(&mut self) {
+        if self.d.files.count == 0 {
             return;
         }
-        let attr = (self.theme_bg << 4) | self.theme_text;
-        self.screen.frame(win.x, win.y, win.w, win.h, attr, focused);
-        // Заголовок.
-        let title = win.title_str();
-        let max = win.w.saturating_sub(4);
-        let shown = &title[..title.len().min(max)];
-        self.screen.put(win.x + 2, win.y, b'[', attr);
-        self.screen.text(win.x + 3, win.y, shown, if focused { self.theme_accent } else { attr });
-        self.screen.put(win.x + 3 + shown.len(), win.y, b']', attr);
-
-        let (cx, cy, cw, ch) = (win.cx(), win.cy(), win.cw(), win.ch());
-        if cw == 0 || ch == 0 {
+        let mut name = [0u8; 64];
+        let line = self.d.files.line(self.d.files.sel);
+        let n = line.len().min(64);
+        name[..n].copy_from_slice(&line[..n]);
+        if n == 0 {
             return;
         }
-        // Клиентская область непрозрачна: иначе содержимое нижних окон
-        // просвечивает через пустые знакоместа верхнего.
-        self.screen.fill(cx, cy, cw, ch, b' ', attr);
-        match win.kind {
-            Kind::Terminal => {
-                let slot = win.session;
-                if slot < MAX_SESS && self.sessions[slot].used {
-                    let cols = cw.min(SESS_COLS);
-                    let rows = ch.min(SESS_ROWS);
-                    for row in 0..rows {
-                        for col in 0..cols {
-                            let b = self.sessions[slot].grid[row * SESS_COLS + col];
-                            self.screen.put(cx + col, cy + row, if b == 0 { b' ' } else { b }, attr);
-                        }
+        let is_dir = name[n - 1] == b'/';
+        let mut path = [0u8; 64];
+        let mut pl = self.d.files.cwd_len;
+        path[..pl].copy_from_slice(&self.d.files.cwd[..pl]);
+        if is_dir {
+            // Убираем завершающий слэш имени.
+            let comp = &name[..n - 1];
+            if comp == b".." {
+                if pl > 1 {
+                    pl -= 1;
+                    while pl > 1 && path[pl - 1] != b'/' {
+                        pl -= 1;
                     }
-                    if focused && self.sessions[slot].alive {
-                        let cur_y = cy + self.sessions[slot].cy.min(rows.saturating_sub(1));
-                        let cur_x = cx + self.sessions[slot].cx.min(cols.saturating_sub(1));
-                        self.screen.put(cur_x, cur_y, b'_', self.theme_accent);
-                    }
-                } else {
-                    self.screen.text(cx, cy, "(session closed)", attr);
+                }
+                self.d.files.cwd_len = pl;
+                self.d.files.sel = 0;
+                self.d.files.refresh();
+                return;
+            }
+            if pl + comp.len() <= path.len() {
+                if pl > 1 || path[0] != b'/' {
+                    path[pl] = b'/';
+                    pl += 1;
+                }
+                path[pl..pl + comp.len()].copy_from_slice(comp);
+                pl += comp.len();
+                if let Ok(p) = core::str::from_utf8(&path[..pl]) {
+                    self.d.files.set_cwd(p);
+                    self.d.files.refresh();
                 }
             }
-            Kind::Files => {
-                self.screen.text(cx, cy, self.files.cwd_str(), self.theme_accent);
-                let rows = ch.saturating_sub(1);
-                let first = if self.files.sel >= rows { self.files.sel + 1 - rows } else { 0 };
-                for row in 0..rows {
-                    let item = first + row;
-                    if item >= self.files.count {
-                        break;
-                    }
-                    let selected = item == self.files.sel;
-                    let line = self.files.line(item);
-                    if let Ok(text) = core::str::from_utf8(line) {
-                        if selected {
-                            self.screen.fill(cx, cy + 1 + row, cw, 1, b' ', self.theme_bar);
-                            self.screen.text(cx, cy + 1 + row, text, self.theme_bar);
-                        } else {
-                            self.screen.text(cx, cy + 1 + row, text, attr);
-                        }
-                    }
+        } else {
+            if pl + 1 + n <= path.len() {
+                if pl > 1 || path[0] != b'/' {
+                    path[pl] = b'/';
+                    pl += 1;
                 }
-            }
-            Kind::Editor => {
-                let name = self.editor.name_str();
-                let label = if self.editor.dirty { "*" } else { " " };
-                self.screen.text(cx, cy, label, self.theme_accent);
-                self.screen.text(cx + 1, cy, name, self.theme_accent);
-                let (crow, ccol) = self.editor.row_col();
-                let rows = ch.saturating_sub(1);
-                let first = if crow >= rows { crow + 1 - rows } else { 0 };
-                let mut line = 0usize;
-                let mut col = 0usize;
-                for i in 0..self.editor.len {
-                    let b = self.editor.buf[i];
-                    if line >= first && line - first < rows {
-                        let y = cy + 1 + (line - first);
-                        if b == b'\n' {
-                            line += 1;
-                            col = 0;
-                            continue;
-                        }
-                        if col < cw {
-                            self.screen.put(cx + col, y, b, attr);
-                            col += 1;
-                        }
-                    } else if b == b'\n' {
-                        line += 1;
-                        col = 0;
-                    } else {
-                        col += 1;
+                path[pl..pl + n].copy_from_slice(&name[..n]);
+                pl += n;
+                if let Ok(p) = core::str::from_utf8(&path[..pl]) {
+                    if self.d.editor.load(p) {
+                        self.open_window(Kind::Editor, Rect::new(520, 120, 620, 520));
                     }
-                }
-                if focused {
-                    let y = cy + 1 + crow.saturating_sub(first);
-                    let x = cx + ccol.min(cw.saturating_sub(1));
-                    if y < cy + ch {
-                        self.screen.put(x, y, b'_', self.theme_accent);
-                    }
-                }
-            }
-            Kind::Procs => {
-                let rows = ch;
-                let first = if self.procs.sel >= rows { self.procs.sel + 1 - rows } else { 0 };
-                for row in 0..rows {
-                    let item = first + row;
-                    let line = self.procs.line(item);
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Ok(text) = core::str::from_utf8(line) {
-                        if item == self.procs.sel {
-                            self.screen.fill(cx, cy + row, cw, 1, b' ', self.theme_bar);
-                            self.screen.text(cx, cy + row, text, self.theme_bar);
-                        } else {
-                            self.screen.text(cx, cy + row, text, attr);
-                        }
-                    }
-                }
-            }
-            Kind::Settings => {
-                let lines = [
-                    "Theme comes from system.toml:",
-                    "  desktop.theme_text",
-                    "  desktop.theme_background",
-                    "  desktop.theme_bar_text",
-                    "  desktop.theme_bar_background",
-                    "  desktop.theme_accent",
-                    "  desktop.startup_terminals",
-                    "",
-                    "Session state is not persisted:",
-                    "window positions and buffers",
-                    "live only in this process.",
-                ];
-                for (row, text) in lines.iter().enumerate() {
-                    if row >= ch {
-                        break;
-                    }
-                    self.screen.text(cx, cy + row, text, attr);
-                }
-            }
-            Kind::Help => {
-                let lines = [
-                    "F1  help        F2  menu",
-                    "F3  files       F4  editor",
-                    "F5  processes   F6  settings",
-                    "Ctrl+N new terminal",
-                    "Ctrl+W close window",
-                    "F7 move  F8 resize  F9 minimize",
-                    "Ctrl+S save (editor)",
-                    "Tab  next window",
-                    "Arrows navigate, Enter opens",
-                    "Esc  close menu / cancel",
-                    "",
-                    "Terminal windows are real",
-                    "processes over pipes.",
-                ];
-                for (row, text) in lines.iter().enumerate() {
-                    if row >= ch {
-                        break;
-                    }
-                    self.screen.text(cx, cy + row, text, attr);
                 }
             }
         }
     }
+}
 
-    fn draw_taskbar(&mut self) {
-        let y = H - 2;
-        self.screen.fill(0, y, W, 1, b' ', self.theme_bar);
-        let mut x = 1usize;
-        for i in 0..MAX_WIN {
-            if !self.windows[i].used {
-                continue;
-            }
-            let focused = self.focus == i && !self.windows[i].minimized;
-            let label = self.windows[i].title_str();
-            let mut buf = [0u8; 20];
-            let open = if self.windows[i].minimized { b'-' } else { b'[' };
-            buf[0] = if focused { open } else { b' ' };
-            let n = label.len().min(14);
-            buf[1..1 + n].copy_from_slice(&label.as_bytes()[..n]);
-            buf[1 + n] = if focused { b']' } else { b' ' };
-            if let Ok(text) = core::str::from_utf8(&buf[..n + 2]) {
-                self.screen.text(x, y, text, if focused { self.theme_accent } else { self.theme_bar });
-                x += n + 3;
-            }
-            if x > W - 16 {
-                break;
-            }
-        }
-    }
+// --- ввод -----------------------------------------------------------------
 
-    fn draw_status(&mut self) {
-        let y = H - 1;
-        self.screen.fill(0, y, W, 1, b' ', self.theme_bar);
-        let mut text = [0u8; 64];
-        let n = self.status_len.min(48);
-        text[..n].copy_from_slice(&self.status[..n]);
-        if let Ok(status) = core::str::from_utf8(&text[..n]) {
-            self.screen.text(1, y, status, self.theme_bar);
-        }
-        if config::DESKTOP_CLOCK {
-            let ms = time_ms();
-            let secs = ms / 1000;
-            let mut clock = [b'0'; 8];
-            clock[2] = b':';
-            clock[5] = b':';
-            clock[0] = b'0' + ((secs / 36000) % 10) as u8;
-            clock[1] = b'0' + ((secs / 3600) % 10) as u8;
-            clock[3] = b'0' + ((secs / 600) % 6) as u8;
-            clock[4] = b'0' + ((secs / 60) % 10) as u8;
-            clock[6] = b'0' + ((secs / 10) % 6) as u8;
-            clock[7] = b'0' + (secs % 10) as u8;
-            if let Ok(text) = core::str::from_utf8(&clock) {
-                self.screen.text(W - 10, y, text, self.theme_bar);
-            }
-        }
-    }
-
-    fn draw_menu(&mut self) {
-        let items = [
-            "Terminal",
-            "Files",
-            "Editor",
-            "Processes",
-            "Settings",
-            "Help",
-        ];
-        let w = 22;
-        let h = items.len() + 2;
-        let x = 2;
-        let y = 2;
-        let attr = (self.theme_bg << 4) | self.theme_text;
-        self.screen.fill(x, y, w, h, b' ', attr);
-        self.screen.frame(x, y, w, h, attr, true);
-        self.screen.text(x + 2, y, "[menu]", self.theme_accent);
-        for (i, item) in items.iter().enumerate() {
-            let selected = i == self.menu_sel;
-            if selected {
-                self.screen.fill(x + 1, y + 1 + i, w - 2, 1, b' ', self.theme_bar);
-                self.screen.text(x + 2, y + 1 + i, item, self.theme_bar);
-            } else {
-                self.screen.text(x + 2, y + 1 + i, item, attr);
-            }
-        }
-    }
-
-    fn draw_prompt(&mut self) {
-        let w = 46;
-        let h = 5;
-        let x = (W - w) / 2;
-        let y = (H - h) / 2;
-        let attr = (self.theme_bg << 4) | self.theme_text;
-        self.screen.fill(x, y, w, h, b' ', attr);
-        self.screen.frame(x, y, w, h, attr, true);
-        self.screen.text(x + 2, y, "[unsaved]", self.theme_accent);
-        self.screen.text(x + 2, y + 1, "Save changes before closing?", attr);
-        self.screen.text(x + 2, y + 2, "y - save   n - discard   Esc - cancel", attr);
-    }
-
-    // --- ввод ----------------------------------------------------------------
-
+impl<'a> Ui<'a> {
     fn on_key(&mut self, key: u8) {
-        self.metrics.keys += 1;
+        self.d.metrics.keys += 1;
 
-        if self.prompt != 0 {
+        // Служебные клавиши работают всегда: снимок состояния и выход не
+        // должны зависеть от того, открыто ли меню или модальное окно.
+        if key == 0x04 {
+            self.dump();
+            return;
+        }
+        if key == 0x11 {
+            fb_restore();
+            exit(0);
+        }
+
+        if self.d.prompt != 0 {
             match key {
                 b'y' | b'Y' => {
-                    let n = self.editor.save();
-                    if n >= 0 {
-                        self.set_status("saved");
-                        let win = self.prompt_win;
-                        self.prompt = 0;
-                        self.close_window(win);
-                    } else {
-                        self.set_status("save failed");
+                    if self.d.editor.save() >= 0 {
+                        let w = self.d.prompt_win;
+                        self.d.prompt = 0;
+                        self.d.editor.dirty = false;
+                        self.close_window(w);
                     }
                 }
                 b'n' | b'N' => {
-                    self.editor.dirty = false;
-                    let win = self.prompt_win;
-                    self.prompt = 0;
-                    self.close_window(win);
+                    self.d.editor.dirty = false;
+                    let w = self.d.prompt_win;
+                    self.d.prompt = 0;
+                    self.close_window(w);
                 }
-                0x1B => self.prompt = 0,
+                0x1B => self.d.prompt = 0,
                 _ => {}
             }
-            self.screen.mark_all();
             return;
         }
 
-        // Глобальные сочетания.
+        if self.d.launcher {
+            match key {
+                KEY_UP => {
+                    if self.d.launcher_sel > 0 {
+                        self.d.launcher_sel -= 1;
+                    }
+                }
+                KEY_DOWN => {
+                    if self.d.launcher_sel + 1 < 7 {
+                        self.d.launcher_sel += 1;
+                    }
+                }
+                0x08 | 0x7F => {
+                    if self.d.launcher_len > 0 {
+                        self.d.launcher_len -= 1;
+                    }
+                }
+                b'\n' => {
+                    self.d.launcher = false;
+                    self.launcher_action(self.d.launcher_sel);
+                }
+                0x1B => self.d.launcher = false,
+                k if (k as char).is_ascii_alphanumeric() || k == b' ' => {
+                    if self.d.launcher_len < self.d.launcher_query.len() {
+                        self.d.launcher_query[self.d.launcher_len] = k;
+                        self.d.launcher_len += 1;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.d.mode != 0 {
+            self.move_resize(key);
+            return;
+        }
+
+        // Глобальные клавиши.
         match key {
-            KEY_F2 => {
-                self.menu = !self.menu;
-                self.screen.mark_all();
+            KEY_F1 => {
+                self.d.view = if self.d.view == View::Hub {
+                    View::Desktop
+                } else {
+                    View::Hub
+                };
                 return;
             }
-            KEY_F1 => {
-                self.open_window(Kind::Help, 20, 4, 44, 16);
-                self.screen.mark_all();
+            KEY_F2 => {
+                self.d.launcher = !self.d.launcher;
+                self.d.launcher_len = 0;
                 return;
             }
             KEY_F3 => {
-                self.files.refresh();
-                self.open_window(Kind::Files, 2, 3, 34, 14);
-                self.screen.mark_all();
+                self.d.view = View::Desktop;
+                self.d.files.refresh();
+                self.open_window(Kind::Files, Rect::new(70, TOPBAR + 40, 520, 460));
                 return;
             }
             KEY_F4 => {
-                if self.editor.name_len == 0 {
-                    self.editor.load("/mnt/note.txt");
+                self.d.view = View::Desktop;
+                if self.d.editor.name_len == 0 {
+                    self.d.editor.load("/mnt/note.txt");
                 }
-                self.open_window(Kind::Editor, 44, 5, 34, 16);
-                self.screen.mark_all();
+                self.open_window(Kind::Editor, Rect::new(520, 120, 620, 520));
                 return;
             }
             KEY_F5 => {
-                self.procs.refresh();
-                self.open_window(Kind::Procs, 30, 6, 44, 14);
-                self.screen.mark_all();
+                self.d.view = View::Desktop;
+                self.d.procs.refresh();
+                self.open_window(Kind::Procs, Rect::new(300, TOPBAR + 60, 620, 460));
                 return;
             }
             KEY_F6 => {
-                self.open_window(Kind::Settings, 24, 6, 40, 14);
-                self.screen.mark_all();
+                self.d.view = View::Desktop;
+                self.open_window(Kind::Settings, Rect::new(360, TOPBAR + 80, 520, 420));
                 return;
             }
             KEY_F7 => {
-                self.mode = if self.mode == 1 { 0 } else { 1 };
-                self.set_status("move mode: arrows move, Esc/Enter done");
-                self.screen.mark_all();
+                self.d.mode = if self.d.mode == 1 { 0 } else { 1 };
                 return;
             }
             KEY_F8 => {
-                self.mode = if self.mode == 2 { 0 } else { 2 };
-                self.set_status("resize mode: arrows resize, Esc/Enter done");
-                self.screen.mark_all();
+                self.d.mode = if self.d.mode == 2 { 0 } else { 2 };
                 return;
             }
             KEY_F9 => {
                 if let Some(i) = self.focused_index() {
-                    self.windows[i].minimized = !self.windows[i].minimized;
-                    if self.windows[i].minimized {
-                        self.focus_next();
-                    }
+                    self.d.windows[i].minimized = true;
+                    self.focus_next();
                 }
-                self.screen.mark_all();
                 return;
             }
-            0x0E | 0x14 => {
-                // Ctrl+N (0x0E) — основная привязка; 0x14 оставлен как синоним,
-                // но по последовательному каналу он может трактоваться как XOFF.
+            0x0E => {
+                self.d.view = View::Desktop;
                 self.open_terminal();
-                self.screen.mark_all();
                 return;
             }
             0x17 => {
                 if let Some(i) = self.focused_index() {
                     self.close_window(i);
                 }
-                self.screen.mark_all();
                 return;
-            }
-            0x11 => {
-                // Выход в диагностическую оболочку: экран возвращаем консоли.
-                screen_quiet(false);
-                exit(0);
             }
             0x19 => {
-                // Метрики в последовательный порт: измеряемые величины, а не ощущения.
-                print("metrics: startup=");
-                print_i64(self.metrics.startup_ms as i64);
-                print("ms polls=");
-                print_i64(self.metrics.polls as i64);
-                print(" keys=");
-                print_i64(self.metrics.keys as i64);
-                print(" frames=");
-                print_i64(self.metrics.frames as i64);
-                print(" screen_calls=");
-                print_i64(self.metrics.screen_calls as i64);
-                print(" rows=");
-                print_i64(self.metrics.rows_sent as i64);
-                print(" bytes_out=");
-                print_i64(self.metrics.bytes_out as i64);
-                print("\n");
+                self.d.show_metrics = !self.d.show_metrics;
                 return;
             }
-            0x04 => {
-                // Снимок экрана в текстовом виде: нужен для проверок по serial.
-                let mut dump = [0u8; 2048];
-                let n = screen_dump(&mut dump);
-                if n > 0 {
-                    write(1, &dump[..n as usize]);
+            0x1B => {
+                // Esc выходит из режимов и хаба, но не закрывает окна:
+                // закрытие — осознанное действие (Ctrl+W).
+                if self.d.view == View::Hub {
+                    self.d.view = View::Desktop;
+                } else {
+                    self.d.mode = 0;
                 }
-                print("[desktop-dump]\n");
                 return;
             }
             b'\t' => {
                 self.focus_next();
-                self.screen.mark_all();
                 return;
             }
             _ => {}
         }
 
-        if self.mode != 0 {
-            match key {
-                KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT => {
-                    if let Some(i) = self.focused_index() {
-                        let win = &mut self.windows[i];
-                        match (self.mode, key) {
-                            (1, KEY_UP) => win.y = win.y.saturating_sub(1),
-                            (1, KEY_DOWN) => win.y = (win.y + 1).min(H - 4),
-                            (1, KEY_LEFT) => win.x = win.x.saturating_sub(1),
-                            (1, KEY_RIGHT) => win.x = (win.x + 1).min(W - 12),
-                            (2, KEY_UP) => win.h = win.h.saturating_sub(1).max(3),
-                            (2, KEY_DOWN) => win.h = (win.h + 1).min(H - win.y - 1),
-                            (2, KEY_LEFT) => win.w = win.w.saturating_sub(1).max(6),
-                            (2, KEY_RIGHT) => win.w = (win.w + 1).min(W - win.x - 1),
-                            _ => {}
-                        }
-                    }
-                }
-                0x1B | b'\n' => self.mode = 0,
-                _ => {}
-            }
-            self.screen.mark_all();
+        if self.d.view == View::Hub {
             return;
         }
 
-        if self.mode != 0 {
-            match key {
-                KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT => {
-                    if let Some(i) = self.focused_index() {
-                        let win = &mut self.windows[i];
-                        match (self.mode, key) {
-                            (1, KEY_UP) => win.y = win.y.saturating_sub(1),
-                            (1, KEY_DOWN) => win.y = (win.y + 1).min(H - 4),
-                            (1, KEY_LEFT) => win.x = win.x.saturating_sub(1),
-                            (1, KEY_RIGHT) => win.x = (win.x + 1).min(W - 12),
-                            (2, KEY_UP) => win.h = win.h.saturating_sub(1).max(3),
-                            (2, KEY_DOWN) => win.h = (win.h + 1).min(H - win.y - 1),
-                            (2, KEY_LEFT) => win.w = win.w.saturating_sub(1).max(6),
-                            (2, KEY_RIGHT) => win.w = (win.w + 1).min(W - win.x - 1),
-                            _ => {}
-                        }
-                    }
-                }
-                0x1B | b'\n' => self.mode = 0,
-                _ => {}
-            }
-            self.screen.mark_all();
-            return;
-        }
-
-        if self.menu {
-            match key {
-                KEY_UP => {
-                    if self.menu_sel > 0 {
-                        self.menu_sel -= 1;
-                    }
-                }
-                KEY_DOWN => {
-                    if self.menu_sel + 1 < 6 {
-                        self.menu_sel += 1;
-                    }
-                }
-                b'\n' => {
-                    self.menu = false;
-                    self.menu_action(self.menu_sel);
-                }
-                0x1B => self.menu = false,
-                _ => {}
-            }
-            self.screen.mark_all();
-            return;
-        }
-
-        let Some(index) = self.focused_index() else {
+        let Some(i) = self.focused_index() else {
             return;
         };
-        let kind = self.windows[index].kind;
+        let kind = self.d.windows[i].kind;
         match kind {
             Kind::Terminal => {
-                let slot = self.windows[index].session;
-                let mut bytes = [0u8; 8];
-                let mut n = 0;
-                match key {
+                let slot = self.d.windows[i].session;
+                let mut b = [0u8; 4];
+                let n = match key {
                     b'\n' => {
-                        bytes[0] = b'\n';
-                        n = 1;
+                        b[0] = b'\n';
+                        1
                     }
                     0x08 | 0x7F => {
-                        bytes[0] = 0x08;
-                        n = 1;
+                        b[0] = 0x08;
+                        1
                     }
-                    KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_PGUP | KEY_PGDN => {
-                        bytes[0] = key;
-                        n = 1;
+                    KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT => {
+                        b[0] = key;
+                        1
                     }
-                    k if k >= 0x20 => {
-                        bytes[0] = k;
-                        n = 1;
+                    k if k >= 0x20 && k < 0x7F => {
+                        b[0] = k;
+                        1
                     }
-                    _ => {}
-                }
+                    _ => 0,
+                };
                 if n > 0 {
-                    self.send_to_session(slot, &bytes[..n]);
+                    self.send_session(slot, &b[..n]);
                 }
             }
             Kind::Files => match key {
                 KEY_UP => {
-                    if self.files.sel > 0 {
-                        self.files.sel -= 1;
+                    if self.d.files.sel > 0 {
+                        self.d.files.sel -= 1;
                     }
                 }
                 KEY_DOWN => {
-                    if self.files.sel + 1 < self.files.count {
-                        self.files.sel += 1;
+                    if self.d.files.sel + 1 < self.d.files.count {
+                        self.d.files.sel += 1;
                     }
                 }
                 b'\n' => self.files_enter(),
-                b'r' => {
-                    self.files.refresh();
-                    self.set_status("reloaded");
-                }
+                b'r' => self.d.files.refresh(),
+                b't' => self.d.transparency = !self.d.transparency,
                 _ => {}
             },
             Kind::Procs => match key {
                 KEY_UP => {
-                    if self.procs.sel > 0 {
-                        self.procs.sel -= 1;
+                    if self.d.procs.sel > 0 {
+                        self.d.procs.sel -= 1;
                     }
                 }
                 KEY_DOWN => {
-                    if self.procs.sel + 1 < self.procs.count() {
-                        self.procs.sel += 1;
+                    if self.d.procs.sel + 1 < self.d.procs.count() {
+                        self.d.procs.sel += 1;
                     }
                 }
-                b'r' => {
-                    self.procs.refresh();
-                    self.set_status("process list refreshed");
-                }
+                b'r' => self.d.procs.refresh(),
                 b'k' => {
-                    if let Some(pid) = self.procs.selected_pid() {
-                        let r = kill(pid as u64, SIGTERM as u64);
-                        if r < 0 {
-                            self.set_status("kill failed");
-                        } else {
-                            self.set_status("process terminated");
-                            self.procs.refresh();
-                        }
+                    if let Some(pid) = self.d.procs.selected_pid() {
+                        let _ = kill(pid as u64, SIGTERM as u64);
+                        self.d.procs.refresh();
                     }
                 }
                 _ => {}
             },
             Kind::Editor => match key {
                 0x13 => {
-                    let n = self.editor.save();
-                    if n >= 0 {
-                        self.set_status("saved");
-                    } else {
-                        self.set_status("save failed");
-                    }
+                    let _ = self.d.editor.save();
                 }
-                b'\n' => self.editor.insert(b'\n'),
-                0x08 | 0x7F => self.editor.backspace(),
-                KEY_LEFT => self.editor.left(),
-                KEY_RIGHT => self.editor.right(),
-                KEY_UP => self.editor.up(),
-                KEY_DOWN => self.editor.down(),
-                k if k >= 0x20 && k < 0x7F => self.editor.insert(k),
+                b'\n' => self.d.editor.insert(b'\n'),
+                0x08 | 0x7F => self.d.editor.backspace(),
+                KEY_LEFT => self.d.editor.left(),
+                KEY_RIGHT => self.d.editor.right(),
+                KEY_UP => self.d.editor.up(),
+                KEY_DOWN => self.d.editor.down(),
+                k if k >= 0x20 && k < 0x7F => self.d.editor.insert(k),
                 _ => {}
             },
-            Kind::Settings | Kind::Help => {}
+            Kind::Settings => match key {
+                b't' => self.d.transparency = !self.d.transparency,
+                b'm' => self.d.reduced_motion = !self.d.reduced_motion,
+                _ => {}
+            },
+            Kind::Help => {}
         }
-        self.screen.mark_all();
     }
 
-    fn menu_action(&mut self, sel: usize) {
-        match sel {
-            0 => {
-                let _ = self.open_terminal();
-            }
-            1 => {
-                self.files.refresh();
-                let _ = self.open_window(Kind::Files, 2, 3, 34, 14);
-            }
-            2 => {
-                if self.editor.name_len == 0 {
-                    self.editor.load("/mnt/docs/readme");
+    fn move_resize(&mut self, key: u8) {
+        match key {
+            KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT => {
+                if let Some(i) = self.focused_index() {
+                    let r = &mut self.d.windows[i].r;
+                    match (self.d.mode, key) {
+                        (1, KEY_UP) => r.y = (r.y - 4).max(TOPBAR + 2),
+                        (1, KEY_DOWN) => r.y = (r.y + 4).min(H - r.h - 2),
+                        (1, KEY_LEFT) => r.x = (r.x - 4).max(2),
+                        (1, KEY_RIGHT) => r.x = (r.x + 4).min(W - r.w - 2),
+                        (2, KEY_UP) => r.h = (r.h - 8).max(160),
+                        (2, KEY_DOWN) => r.h = (r.h + 8).min(H - r.y - 2),
+                        (2, KEY_LEFT) => r.w = (r.w - 8).max(240),
+                        (2, KEY_RIGHT) => r.w = (r.w + 8).min(W - r.x - 2),
+                        _ => {}
+                    }
                 }
-                let _ = self.open_window(Kind::Editor, 44, 5, 34, 16);
             }
-            3 => {
-                self.procs.refresh();
-                let _ = self.open_window(Kind::Procs, 30, 6, 44, 14);
-            }
-            4 => {
-                let _ = self.open_window(Kind::Settings, 24, 6, 40, 14);
-            }
-            5 => {
-                let _ = self.open_window(Kind::Help, 20, 4, 44, 16);
-            }
+            0x1B | b'\n' => self.d.mode = 0,
             _ => {}
         }
-        self.screen.mark_all();
     }
 
-    /// Один цикл обработки событий: ждём ввод или вывод сессий, затем рисуем.
-    fn step(&mut self) {
-        let mut entries = [(POLL_CONSOLE, 0u32); 1 + MAX_SESS];
-        let mut ids = [usize::MAX; 1 + MAX_SESS];
-        let mut n = 1usize;
-        for i in 0..MAX_SESS {
-            if self.sessions[i].used && self.sessions[i].alive && self.sessions[i].read_fd >= 0 {
-                entries[n] = (POLL_PIPE_READ, self.sessions[i].read_fd as u32);
-                ids[n] = i;
-                n += 1;
+    fn launcher_action(&mut self, sel: usize) {
+        match sel {
+            0 => self.d.view = View::Hub,
+            1 => {
+                self.d.view = View::Desktop;
+                self.open_terminal();
             }
-        }
-        let mask = poll(&entries[..n], 250);
-        self.metrics.polls += 1;
-
-        if mask & 1 != 0 {
-            let key = readkey();
-            self.on_key(key);
-        }
-        for slot in 1..n {
-            if mask & (1 << slot) != 0 {
-                let idx = ids[slot];
-                if idx != usize::MAX {
-                    self.drain(idx);
+            2 => {
+                self.d.view = View::Desktop;
+                self.d.files.refresh();
+                self.open_window(Kind::Files, Rect::new(70, TOPBAR + 40, 520, 460));
+            }
+            3 => {
+                self.d.view = View::Desktop;
+                if self.d.editor.name_len == 0 {
+                    self.d.editor.load("/mnt/note.txt");
                 }
+                self.open_window(Kind::Editor, Rect::new(520, 120, 620, 520));
+            }
+            4 => {
+                self.d.view = View::Desktop;
+                self.d.procs.refresh();
+                self.open_window(Kind::Procs, Rect::new(300, TOPBAR + 60, 620, 460));
+            }
+            5 => {
+                self.d.view = View::Desktop;
+                self.open_window(Kind::Settings, Rect::new(360, TOPBAR + 80, 520, 420));
+            }
+            _ => {
+                self.d.view = View::Desktop;
+                self.open_window(Kind::Help, Rect::new(420, TOPBAR + 80, 520, 440));
             }
         }
-        // Часы и статус обновляются по таймауту или после событий.
-        self.draw();
-        self.draw_status();
-        let calls = self.screen.flush();
-        self.metrics.screen_calls += calls as u64;
-        self.metrics.rows_sent += calls as u64;
-        self.metrics.frames += 1;
     }
+}
+
+// --- главный цикл ---------------------------------------------------------
+
+fn load_font(buf: *mut u8, cap: usize, path: &str) -> Option<Font<'static>> {
+    let dst = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let n = fread(path, dst);
+    if n <= 0 {
+        return None;
+    }
+    let data = unsafe { core::slice::from_raw_parts(buf as *const u8, n as usize) };
+    Font::load(data)
 }
 
 #[no_mangle]
 pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
-    let (rows, cols) = screen_info();
-    if rows < H || cols < W {
-        print("udesktop: needs an 80x25 text screen\n");
+    let started = time_ms();
+    if !fb_init(W as u32, H as u32) {
+        print("utui: fb_init failed\n");
         exit(1);
     }
+    let Some((fw, fh, pitch, _bpp)) = fb_info() else {
+        print("utui: no fb info\n");
+        exit(1);
+    };
+    let Some(fb) = fb_map() else {
+        print("utui: fb_map failed\n");
+        exit(1);
+    };
+    unsafe {
+        CANVAS = Canvas::new(fb, fw as i32, fh as i32, (pitch / 4) as i32);
+    }
 
-    let desktop = unsafe { &mut DESKTOP };
-    let started = time_ms();
-    desktop.init();
-    desktop.draw();
-    desktop.draw_status();
-    desktop.screen.flush();
-    desktop.metrics.startup_ms = time_ms().saturating_sub(started);
-    desktop.set_status("desktop ready: F1 help, F2 menu, Ctrl+N terminal");
-    // Маркер для автотестов: экран теперь принадлежит рабочему столу.
+    let fonts = Fonts {
+        mono: load_font(
+            unsafe { core::ptr::addr_of_mut!(MONO_BUF) as *mut u8 },
+            32768,
+            "/bin/mono13.fnt",
+        ),
+        sans: load_font(
+            unsafe { core::ptr::addr_of_mut!(SANS_BUF) as *mut u8 },
+            80000,
+            "/bin/sans18.fnt",
+        ),
+        sans30: load_font(
+            unsafe { core::ptr::addr_of_mut!(SANS30_BUF) as *mut u8 },
+            210000,
+            "/bin/sans30.fnt",
+        ),
+        display: load_font(
+            unsafe { core::ptr::addr_of_mut!(DISPLAY_BUF) as *mut u8 },
+            700000,
+            "/bin/display64.fnt",
+        ),
+    };
+
+    let d = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP) };
+    let cv = unsafe { &mut *core::ptr::addr_of_mut!(CANVAS) };
+    let mut ui = Ui { cv, fonts: &fonts, d };
+    ui.d.files.refresh();
+    ui.d.procs.refresh();
+    ui.d.transparency = true;
+
+    // Стартовый терминал, чтобы рабочий стол был живым сразу.
+    ui.open_terminal();
+    let dt0 = time_ms();
+    ui.draw(true);
+    ui.d.metrics.draw_ms = time_ms().saturating_sub(dt0);
+    ui.d.metrics.startup_ms = time_ms().saturating_sub(started);
     print("[desktop ready]\n");
 
     loop {
-        desktop.step();
+        let t0 = time_ms();
+        let mut entries = [(POLL_CONSOLE, 0u32); 1 + MAX_SESS];
+        let mut ids = [usize::MAX; 1 + MAX_SESS];
+        let mut n = 1usize;
+        for i in 0..MAX_SESS {
+            let s = &ui.d.sessions[i];
+            if s.used && s.alive && s.read_fd >= 0 {
+                entries[n] = (POLL_PIPE_READ, s.read_fd as u32);
+                ids[n] = i;
+                n += 1;
+            }
+        }
+        let mask = poll(&entries[..n], 200);
+        let mut dirty = false;
+        let mut key_at = 0u64;
+        if mask & 1 != 0 {
+            let key = readkey();
+            key_at = time_ms();
+            ui.on_key(key);
+            dirty = true;
+        }
+        for s in 1..n {
+            if mask & (1 << s) != 0 {
+                let idx = ids[s];
+                if idx != usize::MAX {
+                    ui.drain(idx);
+                    dirty = true;
+                }
+            }
+        }
+
+        // Часы обновляются раз в секунду; при простое — только верхняя панель.
+        let secs = (time_ms() / 1000) as u32;
+        if secs != ui.d.last_clock {
+            ui.d.last_clock = secs;
+            let info = sysinfo();
+            let idle = info[SI_IDLE_TICKS];
+            let total = info[SI_TOTAL_TICKS];
+            let di = idle.saturating_sub(ui.d.prev_idle);
+            let dt = total.saturating_sub(ui.d.prev_total);
+            if dt > 0 {
+                ui.d.cpu_permille = ((dt.saturating_sub(di.min(dt))) * 100 / dt) as i64;
+            }
+            ui.d.prev_idle = idle;
+            ui.d.prev_total = total;
+            if !dirty {
+                // Частичная перерисовка: только верхняя панель.
+                ui.draw_topbar();
+                ui.d.metrics.frames += 1;
+                ui.d.metrics.partial += 1;
+            }
+        }
+
+        if dirty {
+            let dt0 = time_ms();
+            ui.draw(true);
+            let done = time_ms();
+            ui.d.metrics.draw_ms = done.saturating_sub(dt0);
+            if key_at != 0 {
+                ui.d.metrics.last_latency_ms = done.saturating_sub(key_at);
+            }
+        }
     }
 }
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
-    // Экран возвращаем консоли, чтобы паника была видна.
-    screen_quiet(false);
-    print("udesktop: panic\n");
+    fb_restore();
+    print("utui: panic\n");
     exit(-1);
 }
