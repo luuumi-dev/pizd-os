@@ -4,12 +4,14 @@ import os, select, socket, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / 'build' / 'shots'
+OUT = ROOT / 'docs' / 'design' / 'screenshots'
 OUT.mkdir(parents=True, exist_ok=True)
-sock = OUT / 'mon.sock'
+TMP = ROOT / 'build' / 'shots'
+TMP.mkdir(parents=True, exist_ok=True)
+sock = TMP / 'mon.sock'
 if sock.exists():
     sock.unlink()
-log = open(OUT / 'serial.log', 'wb')
+log = open(TMP / 'serial.log', 'wb')
 
 p = subprocess.Popen([
     'qemu-system-x86_64', '-kernel', 'build/os.elf', '-m', '128M',
@@ -58,15 +60,15 @@ def mon(cmd, wait=0.6):
     s.close()
 
 def shot(name):
-    path = (OUT / name).resolve()
-    if path.exists():
-        path.unlink()
-    mon(f'screendump {path}')
+    ppm = (TMP / name).resolve()
+    if ppm.exists():
+        ppm.unlink()
+    mon(f'screendump {ppm}')
     time.sleep(0.4)
-    if path.exists():
+    if ppm.exists():
         from PIL import Image
-        im = Image.open(path)
-        png = path.with_suffix('.png')
+        im = Image.open(ppm)
+        png = (OUT / Path(name).with_suffix('.png').name).resolve()
         im.save(png)
         print('shot', png.name, im.size, png.stat().st_size)
     else:

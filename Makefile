@@ -1,6 +1,6 @@
 BUILD := build
 
-.PHONY: all kernel-only test test-qemu sysconf run run-gui clean
+.PHONY: all kernel-only test test-qemu sysconf run run-gui clean shots
 
 all: sysconf $(BUILD)/sysconf_gen.rs kernel-only
 
@@ -91,3 +91,6 @@ clean:
 
 test-qemu: all
 	python3 tests/qemu_smoke.py
+
+shots: all
+	python3 tools/desk_capture.py
