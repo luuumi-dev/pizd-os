@@ -736,6 +736,13 @@ def desktop_test():
             assert bright2 > 1000, bright2
             assert chrom2 == 0, chrom2
 
+            # Ctrl+C в терминале должен прервать передний процесс.
+            vm.send('run spin.elf\n'); time.sleep(1.0)
+            vm.send('\x03'); time.sleep(1.0)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'terminated by signal 2' in out, out
+
             # H1: четыре терминала, закрыть один и открыть новый — каналы
             # должны освобождаться, иначе pipe() упирается в MAX_PIPES.
             vm.send('\x0e'); time.sleep(1.8)
