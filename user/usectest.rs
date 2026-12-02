@@ -1,8 +1,7 @@
-//! usectest — проверяет, что опасные вызовы отклоняются для чужого процесса.
+//! usectest — опасные вызовы из чужого процесса должны отклоняться.
 //!
-//! Запускается из терминала рабочего стола. Владелец дисплея — рабочий стол,
-//! поэтому FB_MAP/FB_RESTORE должны вернуть -EPERM, а гигантский SCREEN_BLIT —
-//! -EINVAL, не читая память ядра.
+//! Запускается из терминала рабочего стола (владелец дисплея — рабочий стол).
+//! Печатает одну строку, чтобы она целиком попадала в снимок состояния.
 
 #![no_std]
 #![no_main]
@@ -12,32 +11,67 @@ mod usys;
 use core::panic::PanicInfo;
 use usys::*;
 
-fn show(label: &str, v: i64) {
+fn kv(label: &str, v: i64) {
     print(label);
     print_i64(v);
-    print("\n");
+    print(" ");
 }
 
 #[no_mangle]
 pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
+    print("sec ");
+
     // count = 2^63: раньше count*2 переполнялся и ядро читало произвольную
     // физическую память как массив ячеек VGA.
-    let packed = 0u64; // x=0,y=0,w=0,h=0
-    let r1 = syscall4(SYS_SCREEN, SCREEN_BLIT, packed, 0x100000, 1u64 << 63);
-    show("screen_blit_huge=", r1);
+    let r1 = syscall4(SYS_SCREEN, SCREEN_BLIT, 0, 0x100000, 1u64 << 63);
+    kv("screen=", r1);
 
     // LFB можно отображать только по FB_VA и только владельцу дисплея.
     let r2 = syscall3(SYS_FB, FB_MAP, 0x5000_0000, 0);
-    show("fb_map_badva=", r2);
+    kv("fbmap=", r2);
 
     // Чужой процесс не должен уметь вернуть текстовый режим.
     let r3 = syscall3(SYS_FB, FB_RESTORE, 0, 0);
-    show("fb_restore=", r3);
+    kv("fbrestore=", r3);
 
     // kill(pid, 0) — проверка существования, а не SIGTERM.
     let r4 = syscall3(SYS_KILL, 1, 0, 0);
-    show("kill_probe_init=", r4);
+    kv("kill0=", r4);
+    // Убить init из чужого процесса нельзя.
+    let r4b = kill(1, SIGTERM as u64);
+    kv("killinit=", r4b);
 
+    // Короткий буфер в sysinfo/fb_info должен отвергаться, а не переполняться.
+    let mut tmp = [0u8; 64];
+    let r5 = syscall3(SYS_SYSINFO, tmp.as_mut_ptr() as u64, 8, 0);
+    kv("sysinfo_len=", r5);
+    let r6 = syscall3(SYS_FB, FB_INFO, tmp.as_mut_ptr() as u64, 8);
+    kv("fb_info_len=", r6);
+
+    // Статический ресурс нельзя перезаписать через open+write.
+    let fd = open("/bin/mono13.fnt", O_WRONLY);
+    if fd >= 0 {
+        let r = write(fd as u64, b"x");
+        kv("static=", r);
+        close(fd as u64);
+    } else {
+        kv("static_open=", fd);
+    }
+
+    // dup2(fd, fd) не должен убивать дескриптор.
+    let fd2 = open("/bin/readme.txt", O_RDONLY);
+    if fd2 >= 0 {
+        let d = dup2(fd2 as u64, fd2 as u64);
+        let mut b = [0u8; 8];
+        let n = read(fd2 as u64, &mut b);
+        kv("dup2=", d);
+        kv("read=", n);
+        close(fd2 as u64);
+    } else {
+        kv("readme_open=", fd2);
+    }
+
+    print("\n");
     exit(0);
 }
 

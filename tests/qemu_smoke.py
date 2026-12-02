@@ -704,9 +704,15 @@ def desktop_test():
             time.sleep(1.0)
             vm.send('\x04')
             out = vm.until(b'[desktop-dump]')
-            assert b'screen_blit_huge=-22' in out, out
-            assert b'fb_map_badva=-1' in out, out
-            assert b'fb_restore=-1' in out, out
+            assert b'screen=-22' in out, out
+            assert b'fbmap=-1' in out, out
+            assert b'fbrestore=-1' in out, out
+            assert b'kill0=0' in out, out
+            assert b'killinit=-1' in out, out
+            assert b'sysinfo_len=-22' in out, out
+            assert b'fb_info_len=-22' in out, out
+            assert b'static=-' in out, out
+            assert b'dup2=0' in out, out
 
             # Меню приложений.
             vm.send('\x91')
