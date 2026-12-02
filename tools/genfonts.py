@@ -40,7 +40,9 @@ DISPLAY = (
 
 FONTS = [
     ("mono13", MONO, 0, 13, FULL),
+    ("mono16", MONO, 0, 16, FULL),
     ("sans18", INTER, 0, 18, FULL),
+    ("sans22", INTER, 0, 22, FULL),
     ("sans30", INTER, 0, 30, FULL),
     ("display64", INTER, 0, 64, DISPLAY),
 ]

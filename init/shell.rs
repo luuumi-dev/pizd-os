@@ -684,7 +684,7 @@ fn exec_cmd(line: &str) {
         return;
     }
     if cmd == "help" {
-        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, stackcheck, heapcheck, screendump, ping <a.b.c.d>, dns <name>, http <host> [path], run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
+        crate::printk!("commands: help, ls [path], cat <f>, write <f>, rm <f>, mkdir <dir>, chmod <octal> <f>, bench, netinfo, stackcheck, heapcheck, screendump, ping <a.b.c.d>, dns <name>, http <host> [path], run <elf> [args], install <src> /mnt/<dst>, mkfs [--force], mount, df, gfx, pci, blkread <sector>, blkwrite <sector> <text>, ring3test, preempt, ps, free, uptime, sysinfo, clear, reboot\n");
         crate::printk!("paths: plain names live in RamFS; /mnt/<name> lives on the persistent VirtIO disk\n");
     } else if cmd == "pci" {
         crate::drivers::pci::dump_devices();
@@ -724,6 +724,19 @@ fn exec_cmd(line: &str) {
         cmd_mount();
     } else if cmd == "df" {
         cmd_df();
+    } else if cmd == "gfx" {
+        match crate::drivers::fb::info() {
+            Some(i) => crate::printk!(
+                "fb {}x{} pitch={} bpp={} phys=0x{:x} size={} B\n",
+                i.width,
+                i.height,
+                i.pitch,
+                i.bpp,
+                i.phys,
+                i.size
+            ),
+            None => crate::printk!("gfx: text mode (no framebuffer active)\n"),
+        }
     } else if let Some(args) = cmd.strip_prefix("install ") {
         cmd_install(args.trim());
     } else if cmd == "ls" {

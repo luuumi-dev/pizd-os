@@ -60,7 +60,7 @@ $(BUILD)/isr.o: arch/x86_64/isr.asm | $(BUILD)
 USER_PROGS := hello ucat uedit ush spin uexec ufork uforkctx usig uhttp utui ufd upipe upoll ucrash ufb
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .elf,$(USER_PROGS)))
 
-$(BUILD)/lib%.a: user/%.rs user/usys.rs user/gfx.rs abi.rs $(BUILD)/sysconf_gen.rs Makefile | $(BUILD)
+$(BUILD)/lib%.a: user/%.rs user/usys.rs user/gfx.rs user/uobj.rs abi.rs $(BUILD)/sysconf_gen.rs Makefile | $(BUILD)
 	rustc --edition 2021 --crate-type=staticlib -O \
 		-C panic=abort -C no-redzone=yes -C relocation-model=static \
 		user/$*.rs -o $@

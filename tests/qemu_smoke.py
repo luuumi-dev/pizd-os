@@ -160,6 +160,7 @@ def main():
     network_test()
     stack_guard_test()
     desktop_test()
+    framebuffer_test()
 
 
 def screendump(vm, path, timeout=5):
@@ -587,6 +588,28 @@ def stack_guard_test():
     finally:
         vm.close()
     print('PASS: kernel stack overflow hits the guard page and is reported as a double fault')
+
+
+def framebuffer_test():
+    """The pixel path independently of the desktop: mode, map, draw, restore."""
+    vm = VM('framebuffer')
+    try:
+        vm.boot()
+        vm.to_kernel()
+        vm.process.stdin.write(b'run ufb.elf\n')
+        vm.process.stdin.flush()
+        out = vm.until(b'ufb: frame drawn')
+        assert b'ufb: fb 1280x800 pitch=5120 bpp=32' in out, out
+        out = vm.until(b'ufb: done', timeout=20)
+        assert b'ufb: done' in out, out
+        # restore_text must bring the diagnostic shell back.
+        vm.until(KERNEL_PROMPT)
+        vm.prompt = KERNEL_PROMPT
+        out = vm.command('free')
+        assert b'PMM:' in out, out
+    finally:
+        vm.close()
+    print('PASS: framebuffer mode, LFB mapping, drawing and text-mode restore')
 
 
 def desktop_test():

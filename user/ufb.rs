@@ -8,6 +8,7 @@
 #![no_main]
 
 mod gfx;
+mod uobj;
 mod usys;
 
 use core::panic::PanicInfo;
