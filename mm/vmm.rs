@@ -11,6 +11,9 @@ pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
 /// Программный бит (доступен для ОС, CPU его игнорирует): страница отображает
 /// MMIO/устройство, а не кадр из PMM, поэтому освобождать её нельзя.
 pub const PAGE_DEVICE: u64 = 1 << 9;
+/// Не кэшировать (MMIO): биты PCD/PWT.
+pub const PAGE_PCD: u64 = 1 << 3;
+pub const PAGE_PWT: u64 = 1 << 4;
 
 /// Окно ядра для стеков задач: отдельные виртуальные адреса, чтобы под стеком
 /// оставалась реально несмонтированная защитная страница.
@@ -387,9 +390,11 @@ pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
             }
             if (e3 & PAGE_HUGE) != 0 {
                 // 1 GiB пользовательские страницы не поддерживаются.
+                destroy_user_pml4_locked(new_pml4);
                 return None;
             }
             let Some(new_pd) = pmm::alloc_frame() else {
+                destroy_user_pml4_locked(new_pml4);
                 return None;
             };
             let dst_pd = phys_to_table(new_pd);
@@ -403,6 +408,7 @@ pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
                     continue;
                 }
                 let Some(new_pt) = pmm::alloc_frame() else {
+                    destroy_user_pml4_locked(new_pml4);
                     return None;
                 };
                 let dst_pt = phys_to_table(new_pt);
@@ -415,7 +421,14 @@ pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
                     if (e1 & PAGE_PRESENT) == 0 {
                         continue;
                     }
+                    // MMIO/device mappings никогда не копируются: физический
+                    // адрес LFB может быть выше identity map, и fork не должен
+                    // ни читать его как виртуальный, ни плодить копии.
+                    if (e1 & PAGE_DEVICE) != 0 {
+                        continue;
+                    }
                     let Some(new_frame) = pmm::alloc_frame() else {
+                        destroy_user_pml4_locked(new_pml4);
                         return None;
                     };
                     core::ptr::copy_nonoverlapping(
@@ -458,6 +471,43 @@ pub fn map_page_in(pml4_phys: u64, virt: u64, phys: u64, flags: u64) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Снимает одно отображение в заданном PML4 без освобождения фрейма.
+/// Нужен для отката частично выполненного `FB_MAP`.
+pub fn unmap_page_in(pml4_phys: u64, virt: u64) -> Option<u64> {
+    if (virt & 0xFFF) != 0 {
+        return None;
+    }
+    let _guard = VMM_LOCK.lock();
+    unsafe {
+        let pml4 = phys_to_table(pml4_phys & ADDR_MASK);
+        let e4 = pml4.entries[pml4_index(virt)];
+        if (e4 & PAGE_PRESENT) == 0 {
+            return None;
+        }
+        let pdpt = phys_to_table(e4 & ADDR_MASK);
+        let e3 = pdpt.entries[pdpt_index(virt)];
+        if (e3 & PAGE_PRESENT) == 0 || (e3 & PAGE_HUGE) != 0 {
+            return None;
+        }
+        let pd = phys_to_table(e3 & ADDR_MASK);
+        let e2 = pd.entries[pd_index(virt)];
+        if (e2 & PAGE_PRESENT) == 0 || (e2 & PAGE_HUGE) != 0 {
+            return None;
+        }
+        let pt = phys_to_table(e2 & ADDR_MASK);
+        let pte = &mut pt.entries[pt_index(virt)];
+        if (*pte & PAGE_PRESENT) == 0 {
+            return None;
+        }
+        let phys = *pte & ADDR_MASK;
+        *pte = 0;
+        if (read_cr3() & ADDR_MASK) == (pml4_phys & ADDR_MASK) {
+            invlpg(virt);
+        }
+        Some(phys)
+    }
 }
 
 pub fn is_user_range_mapped(pml4_phys: u64, ptr: u64, len: usize, need_write: bool) -> bool {
@@ -510,56 +560,60 @@ pub fn destroy_user_pml4(pml4_phys: u64) {
         return;
     }
     let _guard = VMM_LOCK.lock();
-    unsafe {
-        if (read_cr3() & ADDR_MASK) == (pml4_phys & ADDR_MASK) {
-            return; // Never free active CR3
-        }
-        let pml4 = phys_to_table(pml4_phys & ADDR_MASK);
-        for i4 in 0..512 {
-            // Окно стеков ядра общее: освобождать его вместе с процессом нельзя.
-            if i4 == KSTACK_PML4_INDEX {
-                continue;
-            }
-            let e4 = pml4.entries[i4];
-            if (e4 & PAGE_PRESENT) == 0 {
-                continue;
-            }
-            let pdpt_phys = e4 & ADDR_MASK;
-            let pdpt = phys_to_table(pdpt_phys);
-            for i3 in 0..512 {
-                // Skip PDPT[0] inside PML4[0]: it is the shared 0..1GiB kernel identity map
-                if i4 == 0 && i3 == 0 {
-                    continue;
-                }
-                let e3 = pdpt.entries[i3];
-                if (e3 & PAGE_PRESENT) == 0 || (e3 & PAGE_HUGE) != 0 {
-                    continue;
-                }
-                let pd_phys = e3 & ADDR_MASK;
-                let pd = phys_to_table(pd_phys);
-                for i2 in 0..512 {
-                    let e2 = pd.entries[i2];
-                    if (e2 & PAGE_PRESENT) == 0 || (e2 & PAGE_HUGE) != 0 {
-                        continue;
-                    }
-                    let pt_phys = e2 & ADDR_MASK;
-                    let pt = phys_to_table(pt_phys);
-                    for i1 in 0..512 {
-                        let e1 = pt.entries[i1];
-                        // MMIO (framebuffer) не принадлежит PMM: освобождать нельзя.
-                        if (e1 & PAGE_PRESENT) != 0
-                            && (e1 & PAGE_USER) != 0
-                            && (e1 & PAGE_DEVICE) == 0
-                        {
-                            pmm::free_frame(e1 & ADDR_MASK);
-                        }
-                    }
-                    pmm::free_frame(pt_phys);
-                }
-                pmm::free_frame(pd_phys);
-            }
-            pmm::free_frame(pdpt_phys);
-        }
-        pmm::free_frame(pml4_phys & ADDR_MASK);
+    unsafe { destroy_user_pml4_locked(pml4_phys); }
+}
+
+/// Освобождает адресное пространство, уже удерживая VMM_LOCK. Нужен для отката
+/// неудачного clone_user_pml4: иначе частично построенные таблицы утекают.
+unsafe fn destroy_user_pml4_locked(pml4_phys: u64) {
+    if (read_cr3() & ADDR_MASK) == (pml4_phys & ADDR_MASK) {
+        return; // Never free active CR3
     }
+    let pml4 = phys_to_table(pml4_phys & ADDR_MASK);
+    for i4 in 0..512 {
+        // Окно стеков ядра общее: освобождать его вместе с процессом нельзя.
+        if i4 == KSTACK_PML4_INDEX {
+            continue;
+        }
+        let e4 = pml4.entries[i4];
+        if (e4 & PAGE_PRESENT) == 0 {
+            continue;
+        }
+        let pdpt_phys = e4 & ADDR_MASK;
+        let pdpt = phys_to_table(pdpt_phys);
+        for i3 in 0..512 {
+            // Skip PDPT[0] inside PML4[0]: it is the shared 0..1GiB kernel identity map
+            if i4 == 0 && i3 == 0 {
+                continue;
+            }
+            let e3 = pdpt.entries[i3];
+            if (e3 & PAGE_PRESENT) == 0 || (e3 & PAGE_HUGE) != 0 {
+                continue;
+            }
+            let pd_phys = e3 & ADDR_MASK;
+            let pd = phys_to_table(pd_phys);
+            for i2 in 0..512 {
+                let e2 = pd.entries[i2];
+                if (e2 & PAGE_PRESENT) == 0 || (e2 & PAGE_HUGE) != 0 {
+                    continue;
+                }
+                let pt_phys = e2 & ADDR_MASK;
+                let pt = phys_to_table(pt_phys);
+                for i1 in 0..512 {
+                    let e1 = pt.entries[i1];
+                    // MMIO (framebuffer) не принадлежит PMM: освобождать нельзя.
+                    if (e1 & PAGE_PRESENT) != 0
+                        && (e1 & PAGE_USER) != 0
+                        && (e1 & PAGE_DEVICE) == 0
+                    {
+                        pmm::free_frame(e1 & ADDR_MASK);
+                    }
+                }
+                pmm::free_frame(pt_phys);
+            }
+            pmm::free_frame(pd_phys);
+        }
+        pmm::free_frame(pdpt_phys);
+    }
+    pmm::free_frame(pml4_phys & ADDR_MASK);
 }

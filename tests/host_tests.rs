@@ -226,3 +226,15 @@ fn halftone_object_is_bounded_and_not_empty() {
     let lit = data.iter().filter(|b| **b != 0).count();
     assert!(lit > 20_000, "object has too few lit pixels: {lit}");
 }
+
+
+#[test]
+fn fb_window_is_pml4_128_and_user_range() {
+    const FB_VA: u64 = 0x0000_4000_0000_0000;
+    const USER_BASE: u64 = 0x4000_0000;
+    const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+    assert_eq!(pml4_index(FB_VA), 128);
+    assert!(FB_VA >= USER_BASE && FB_VA < USER_LIMIT);
+    // 1280x800x4 fits inside the 512 GiB covered by one PML4 entry.
+    assert!(FB_VA + 4 * 1024 * 1024 < FB_VA + (1u64 << 39));
+}

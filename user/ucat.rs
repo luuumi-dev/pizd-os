@@ -16,7 +16,7 @@ pub extern "C" fn _start(argc: u64, argv: *const *const u8) -> ! {
         Some(n) => n,
         None => {
             print("file: ");
-            let r = read_line(&mut path_buf);
+            let r = readline(&mut path_buf);
             if r < 0 {
                 print_errno("read", r);
                 exit(1);

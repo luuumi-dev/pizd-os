@@ -368,6 +368,10 @@ pub fn dup2(slot: usize, old: u32, new: u32) -> Result<(), &'static str> {
     if ofd == u16::MAX {
         return Err("bad file descriptor");
     }
+    // dup2(fd, fd) — no-op, иначе refcount упадёт до нуля и дескриптор умрёт.
+    if old == new {
+        return Ok(());
+    }
     let previous = t.fds[slot][new as usize];
     if previous != u16::MAX {
         t.drop_ofd(previous as usize);
@@ -446,6 +450,65 @@ pub fn close(slot: usize, fd: u32) -> Result<(), &'static str> {
     t.fds[slot][fd as usize] = u16::MAX;
     t.drop_ofd(ofd as usize);
     Ok(())
+}
+
+/// Читает строку до '\n' (не включая его). Для канала — по байту, потому что
+/// pipe возвращает столько байт, сколько уже пришло, а не целую строку.
+/// Для консоли используется штатный редактор строки.
+pub fn readline(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    let snap = {
+        let t = VFS.lock();
+        t.snapshot(slot, fd).ok_or("bad file descriptor")?
+    };
+    match snap.target {
+        Target::Console => {
+            let mut line = [0u8; crate::drivers::tty::LINE_MAX];
+            crate::kernel::sched::set_console_wait(true);
+            unsafe { crate::arch::x86_64::io::sti(); }
+            let res = crate::drivers::tty::read_line("", &mut line);
+            unsafe { crate::arch::x86_64::io::cli(); }
+            crate::kernel::sched::set_console_wait(false);
+            match res {
+                Some(text) => {
+                    let n = text.len().min(out.len());
+                    out[..n].copy_from_slice(&text.as_bytes()[..n]);
+                    Ok(n)
+                }
+                None => Err("interrupted"),
+            }
+        }
+        Target::Pipe { id, write } => {
+            if write {
+                return Err("bad file descriptor");
+            }
+            unsafe { crate::arch::x86_64::io::sti(); }
+            let res = (|| -> Result<usize, &'static str> {
+                let mut n = 0usize;
+                while n < out.len() {
+                    let mut b = [0u8; 1];
+                    let r = crate::kernel::pipe::read(id, &mut b)?;
+                    if r == 0 {
+                        break;
+                    }
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    if b[0] == b'\r' {
+                        continue;
+                    }
+                    out[n] = b[0];
+                    n += 1;
+                }
+                Ok(n)
+            })();
+            unsafe { crate::arch::x86_64::io::cli(); }
+            res
+        }
+        _ => read(slot, fd, out),
+    }
 }
 
 pub fn read(slot: usize, fd: u32, out: &mut [u8]) -> Result<usize, &'static str> {

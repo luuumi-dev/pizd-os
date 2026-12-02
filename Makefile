@@ -57,7 +57,7 @@ $(BUILD)/boot.o: arch/x86_64/boot.asm | $(BUILD)
 $(BUILD)/isr.o: arch/x86_64/isr.asm | $(BUILD)
 	nasm -f elf64 $< -o $@
 
-USER_PROGS := hello ucat uedit ush spin uexec ufork uforkctx usig uhttp utui ufd upipe upoll ucrash ufb
+USER_PROGS := hello ucat uedit ush spin uexec ufork uforkctx usig uhttp utui ufd upipe upoll ucrash ufb usectest
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .elf,$(USER_PROGS)))
 
 $(BUILD)/lib%.a: user/%.rs user/usys.rs user/gfx.rs user/uobj.rs abi.rs $(BUILD)/sysconf_gen.rs Makefile | $(BUILD)

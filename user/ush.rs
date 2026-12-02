@@ -78,7 +78,7 @@ fn cmd_edit(path: &str) {
     let mut line = [0u8; LINE];
     loop {
         print("> ");
-        let got = read_line(&mut line);
+        let got = readline(&mut line);
         if got < 0 {
             print("\naborted, nothing saved\n");
             return;
@@ -118,7 +118,7 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
 
     loop {
         print("ush$ ");
-        let n = read_line(&mut line);
+        let n = readline(&mut line);
         if n < 0 {
             // Ctrl+C отменяет текущую строку, но не завершает оболочку.
             print("\n");

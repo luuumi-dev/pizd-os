@@ -151,6 +151,9 @@ pub const FB_VA: u64 = 0x0000_4000_0000_0000;
 
 /// `sysinfo(buf, len) -> 0`: реальные счётчики ядра, без выдуманных датчиков.
 pub const SYS_SYSINFO: u64 = 39;
+/// `readline(fd, buf, len) -> n`: строка до '\n' без него. Для канала читает
+/// по байту (pipe отдаёт сколько пришло), для консоли — штатный редактор.
+pub const SYS_READLINE: u64 = 40;
 
 /// Раскладка буфера `SYS_SYSINFO`: u64-поля, все значения — настоящие.
 pub const SI_UPTIME_MS: usize = 0;
@@ -223,6 +226,7 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec { num: SYS_TIME, name: "time_ms", argc: 0, implemented: true, reserved: false },
     SyscallSpec { num: SYS_FB, name: "fb", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SYSINFO, name: "sysinfo", argc: 2, implemented: true, reserved: false },
+    SyscallSpec { num: SYS_READLINE, name: "readline", argc: 3, implemented: true, reserved: false },
     SyscallSpec { num: SYS_SCREEN, name: "screen", argc: 4, implemented: true, reserved: false },
     SyscallSpec { num: SYS_READKEY, name: "readkey", argc: 0, implemented: true, reserved: false },
     SyscallSpec { num: SYS_PS, name: "ps", argc: 2, implemented: true, reserved: false },

@@ -51,6 +51,9 @@ pub struct TaskStruct {
     /// Ожидающие сигналы и маска игнорируемых (бит = номер сигнала).
     pub pending: u32,
     pub ignored: u32,
+    /// Буфер пути текущего syscall: копия из пользовательской памяти, чтобы
+    /// &str пути не алиасил &mut [u8] данных в том же вызове.
+    pub path_buf: [u8; 64],
 }
 
 unsafe impl Send for TaskStruct {}
@@ -75,6 +78,7 @@ impl TaskStruct {
             console_wait: false,
             pending: 0,
             ignored: 0,
+            path_buf: [0; 64],
         }
     }
 }
@@ -244,6 +248,7 @@ pub fn init() {
         console_wait: false,
         pending: 0,
         ignored: 0,
+        path_buf: [0; 64],
     };
     s.current = 0;
     s.enabled = true;
@@ -355,6 +360,7 @@ pub fn spawn(name: &str, entry: fn() -> !) -> Option<u32> {
                 console_wait: false,
                 pending: 0,
                 ignored: 0,
+                path_buf: [0; 64],
             };
             Some(pid)
         } else {
@@ -384,6 +390,9 @@ pub fn spawn_user(
     argv: u64,
 ) -> Option<u32> {
     let parent = current_pid();
+    // Ребёнок наследует учётные данные родителя, а не становится root.
+    let uid = current_uid();
+    let gid = current_gid();
     let Some((stack_base, kstack_top, stack_slot)) = kstack::alloc() else {
         return None;
     };
@@ -429,12 +438,13 @@ pub fn spawn_user(
                 kstack_slot: stack_slot,
                 ticks: 0,
                 exit_code: 0,
-                uid: 0,
-                gid: 0,
+                uid,
+                gid,
                 parent,
                 console_wait: false,
                 pending: 0,
                 ignored: 0,
+                path_buf: [0; 64],
             };
             Some(pid)
         } else {
@@ -535,6 +545,7 @@ pub fn fork_from(
                 console_wait: false,
                 pending: 0,
                 ignored: 0,
+                path_buf: [0; 64],
             };
             Some(pid)
         } else {
@@ -701,6 +712,15 @@ pub fn idle_wakeups() -> u64 {
     IDLE_WAKEUPS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Родитель процесса, если он известен.
+pub fn parent_of(pid: u32) -> Option<u32> {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .find(|t| t.pid == pid && !matches!(t.state, TaskState::Unused))
+        .map(|t| t.parent)
+}
+
 /// Жив ли процесс с таким pid (не зомби и не мёртвый).
 pub fn pid_alive(pid: u32) -> bool {
     let s = SCHED.lock();
@@ -716,6 +736,23 @@ pub fn process_count() -> usize {
         .iter()
         .filter(|t| !matches!(t.state, TaskState::Unused))
         .count()
+}
+
+/// Копирует путь в буфер текущей задачи. Возвращённый &str указывает на
+/// статический массив задач, а не на пользовательскую память, поэтому не
+/// алиасит буфер данных в том же syscall.
+pub fn store_path(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() > 64 {
+        return None;
+    }
+    let (ptr, len) = {
+        let mut s = SCHED.lock();
+        let cur = s.current;
+        let buf = &mut s.tasks[cur].path_buf;
+        buf[..bytes.len()].copy_from_slice(bytes);
+        (buf.as_ptr(), bytes.len())
+    };
+    Some(unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) })
 }
 
 pub fn current_pid() -> u32 {
@@ -883,6 +920,8 @@ pub fn exit_current(code: i64) -> ! {
     // Дескрипторы закрываются при завершении: иначе читатель канала не увидит
     // конец потока, пока родитель не соберёт зомби, и получится взаимная блокировка.
     crate::kernel::vfs::close_all(current_slot());
+    // Если завершился владелец дисплея, вернуть текстовую консоль.
+    crate::drivers::fb::on_process_exit(current_pid());
     without_interrupts(|| {
         let mut s = SCHED.lock();
         let cur = s.current;

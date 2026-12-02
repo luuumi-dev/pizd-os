@@ -419,10 +419,19 @@ impl<'a> Font<'a> {
         let max_w = rd_u16(data, 8) as i32;
         let count = rd_u16(data, 10) as usize;
         let stride = rd_u32(data, 12) as usize;
-        let table = 16;
-        let bitmap = table + count * 8;
-        let need = bitmap + count * cell_h as usize * stride;
-        if cell_h <= 0 || max_w <= 0 || stride == 0 || data.len() < need {
+        let table: usize = 16;
+        let bitmap = table.checked_add(count.checked_mul(8)?)?;
+        let need = bitmap
+            .checked_add(
+                count
+                    .checked_mul(cell_h as usize)?
+                    .checked_mul(stride)?,
+            )?;
+        // stride меньше max_w означал бы чтение за пределами глифа.
+        if cell_h <= 0 || max_w <= 0 || stride == 0 || stride < max_w as usize {
+            return None;
+        }
+        if data.len() < need {
             return None;
         }
         Some(Font {

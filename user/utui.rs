@@ -12,7 +12,12 @@
 #![no_main]
 
 mod gfx;
+mod uobj;
 mod usys;
+
+mod config {
+    include!("../build/sysconf_gen.rs");
+}
 
 use core::panic::PanicInfo;
 use gfx::*;
@@ -47,9 +52,12 @@ const KEY_F9: u8 = 0x98;
 
 // Шрифтовые буферы. Данные лежат в RamFS, копируются один раз при старте.
 static mut MONO_BUF: [u8; 32768] = [0; 32768];
+static mut MONO16_BUF: [u8; 46000] = [0; 46000];
 static mut SANS_BUF: [u8; 80000] = [0; 80000];
+static mut SANS22_BUF: [u8; 115000] = [0; 115000];
 static mut SANS30_BUF: [u8; 210000] = [0; 210000];
 static mut DISPLAY_BUF: [u8; 700000] = [0; 700000];
+static mut OBJ_BUF: [u8; uobj::BYTES] = [0; uobj::BYTES];
 
 struct Fonts {
     mono: Option<Font<'static>>,
@@ -378,12 +386,21 @@ impl Files {
             return b"";
         }
         let s = self.starts[i] as usize;
-        let e = if i + 1 < self.count {
+        let mut e = if i + 1 < self.count {
             self.starts[i + 1] as usize - 1
         } else {
             self.len
         };
-        &self.text[s..e.min(self.len)]
+        e = e.min(self.len);
+        // Последняя строка листинга тоже заканчивается '\n'; без среза имя
+        // каталога получало перевод строки и не открывалось.
+        if e > s && self.text[e - 1] == b'\n' {
+            e -= 1;
+        }
+        if e > s && self.text[e - 1] == b'\r' {
+            e -= 1;
+        }
+        &self.text[s..e]
     }
 }
 
@@ -510,6 +527,10 @@ struct Desktop {
     last_clock: u32,
     show_metrics: bool,
     hub_selected: usize,
+    object_loaded: bool,
+    toast: [u8; 80],
+    toast_len: usize,
+    toast_until: u64,
 }
 
 static mut DESKTOP: Desktop = Desktop {
@@ -544,6 +565,10 @@ static mut DESKTOP: Desktop = Desktop {
     last_clock: 0xFFFF_FFFF,
     show_metrics: false,
     hub_selected: 0,
+    object_loaded: false,
+    toast: [0; 80],
+    toast_len: 0,
+    toast_until: 0,
 };
 
 static mut CANVAS: Canvas = Canvas::new(core::ptr::null_mut(), 0, 0, 0);
@@ -587,6 +612,35 @@ impl<'a> Ui<'a> {
         if let Some(f) = self.mono() {
             f.draw(self.cv, x, y, s, c);
         }
+    }
+
+    fn toast(&mut self, text: &str) {
+        let n = text.len().min(self.d.toast.len());
+        self.d.toast[..n].copy_from_slice(&text.as_bytes()[..n]);
+        self.d.toast_len = n;
+        self.d.toast_until = time_ms() + 3500;
+    }
+
+    fn draw_toast(&mut self) {
+        let n = self.d.toast_len;
+        if n == 0 {
+            return;
+        }
+        let mut b = [0u8; 80];
+        b[..n].copy_from_slice(&self.d.toast[..n]);
+        let text = core::str::from_utf8(&b[..n]).unwrap_or("");
+        let tw = self.mono().map(|f| f.width(text)).unwrap_or(120);
+        let w = (tw + 32).min(460);
+        let h = 40;
+        let r = Rect::new(W - w - 24, H - h - 24, w, h);
+        if self.d.transparency {
+            self.cv.blur_rect(r, 10);
+            self.cv.fill_alpha(r, C_SURFACE, 240);
+        } else {
+            self.cv.fill(r, C_BASE);
+        }
+        self.cv.round_rect(r, 4, C_CONTROL);
+        self.mono_text(r.x + 16, r.y + 12, text, C_TEXT);
     }
 
     fn acrylic(&mut self, r: Rect, alpha: u32, radius: i32) {
@@ -706,8 +760,19 @@ impl<'a> Ui<'a> {
         self.cv.line(360, 560, 720, 520, C_QUIET);
         self.cv.dot(720, 520, 5, C_TEXT);
 
-        // Точечный объект.
-        dithered_object(self.cv, 930, 420, 300);
+        // Точечный объект: предварительно посчитанный ассет, не генерация
+        // шума на каждый кадр. Если файла нет — процедурный запасной путь.
+        if self.d.object_loaded {
+            let data = unsafe {
+                core::slice::from_raw_parts(
+                    core::ptr::addr_of!(OBJ_BUF) as *const u8,
+                    uobj::BYTES,
+                )
+            };
+            uobj::draw(self.cv, 930 - 300, 420 - 300, data);
+        } else {
+            dithered_object(self.cv, 930, 420, 300);
+        }
 
         // Нижние технические данные.
         self.mono_text(58, H - 96, "РАЗРЕШЕНИЕ", C_MUTED);
@@ -948,9 +1013,9 @@ impl<'a> Ui<'a> {
     }
 
     fn cell_metrics(&self) -> (i32, i32) {
-        let Some(f) = self.mono() else { return (0, 0) };
-        let cw = f.glyph(b'M' as u32).map(|g| g.advance).unwrap_or(8);
-        (cw, f.cell_h + 2)
+        let Some(f) = self.mono() else { return (8, 16) };
+        let cw = f.glyph(b'M' as u32).map(|g| g.advance).unwrap_or(8).max(1);
+        (cw, (f.cell_h + 2).max(1))
     }
 
     fn draw_files(&mut self, c: Rect, _focused: bool) {
@@ -1011,13 +1076,34 @@ impl<'a> Ui<'a> {
         self.mono_text(c.x + 12, c.y + 8, marker, C_STRONG);
         self.mono_text(c.x + 28, c.y + 8, nm, C_SECONDARY);
         self.cv.hline(c.x + 12, c.x + c.w - 12, c.y + 28, C_QUIET);
-        if self.d.editor.len == 0 {
-            self.text(c.x + 16, c.y + 50, "Пусто. Откройте файл (F3) или начните печатать.", C_MUTED);
-        }
         let (cw, lh) = self.cell_metrics();
+        let gutter = self.mono().map(|f| f.width("0000") + 12).unwrap_or(44);
+        let text_x = c.x + 12 + gutter;
         let rows = ((c.h - 40) / lh).max(1) as usize;
         let (crow, ccol) = self.d.editor.row_col();
         let first = if crow >= rows { crow + 1 - rows } else { 0 };
+        let total_lines = self.d.editor.buf[..self.d.editor.len]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count()
+            + 1;
+        // Номера строк: моноширинная колонка слева, как в техническом редакторе.
+        if let Some(f) = self.mono() {
+            for r in 0..rows {
+                let ln = first + r + 1;
+                if ln > total_lines {
+                    break;
+                }
+                let mut b = [0u8; 8];
+                let mut n = 0usize;
+                push_num(&mut b, &mut n, ln as i64);
+                let s = core::str::from_utf8(&b[..n]).unwrap_or("");
+                f.draw_right(self.cv, c.x + gutter, c.y + 38 + r as i32 * lh, s, C_MUTED);
+            }
+        }
+        if self.d.editor.len == 0 {
+            self.text(text_x + 4, c.y + 50, "Пусто. Откройте файл (F3) или начните печатать.", C_MUTED);
+        }
         let mut line = 0usize;
         let mut col = 0usize;
         for k in 0..self.d.editor.len {
@@ -1029,11 +1115,15 @@ impl<'a> Ui<'a> {
                     col = 0;
                     continue;
                 }
-                if col < (c.w / cw) as usize && b >= 0x20 {
-                    if let Some(f) = self.mono() {
-                        f.draw(self.cv, c.x + 12 + col as i32 * cw, y, unsafe {
-                            core::str::from_utf8_unchecked(core::slice::from_ref(&b))
-                        }, C_TEXT);
+                if col < (c.w - gutter) as usize / cw as usize {
+                    // Только печатный ASCII: не собираем &str из одиночного
+                    // байта UTF-8 (это было бы UB и роняло редактор).
+                    if (0x20..0x7F).contains(&b) {
+                        if let Some(f) = self.mono() {
+                            f.draw(self.cv, text_x + col as i32 * cw, y, unsafe {
+                                core::str::from_utf8_unchecked(core::slice::from_ref(&b))
+                            }, C_TEXT);
+                        }
                     }
                     col += 1;
                 }
@@ -1046,7 +1136,8 @@ impl<'a> Ui<'a> {
         }
         if focused {
             let y = c.y + 38 + crow.saturating_sub(first) as i32 * lh;
-            let x = c.x + 12 + ccol.min((c.w / cw) as usize - 1) as i32 * cw;
+            let maxcol = ((c.w - gutter) as usize / cw as usize).saturating_sub(1);
+            let x = text_x + ccol.min(maxcol) as i32 * cw;
             self.cv.fill(Rect::new(x, y + 2, cw, lh - 4), C_TEXT);
         }
         self.mono_text(c.x + 12, c.y + c.h - 22, "Ctrl+S сохранить", C_MUTED);
@@ -1143,8 +1234,12 @@ impl<'a> Ui<'a> {
         let x = (W - w) / 2;
         let y = 120;
         let r = Rect::new(x, y, w, h);
-        self.cv.blur_rect(r, 12);
-        self.cv.fill_alpha(r, C_SURFACE, 235);
+        if self.d.transparency {
+            self.cv.blur_rect(r, 12);
+            self.cv.fill_alpha(r, C_SURFACE, 235);
+        } else {
+            self.cv.fill(r, C_BASE);
+        }
         self.cv.round_rect(r, 6, C_CONTROL);
         self.mono_text(x + 20, y + 16, "МЕНЮ", C_MUTED);
         // Поиск.
@@ -1195,8 +1290,12 @@ impl<'a> Ui<'a> {
         let x = (W - w) / 2;
         let y = (H - h) / 2;
         let r = Rect::new(x, y, w, h);
-        self.cv.blur_rect(r, 10);
-        self.cv.fill_alpha(r, C_SURFACE, 245);
+        if self.d.transparency {
+            self.cv.blur_rect(r, 10);
+            self.cv.fill_alpha(r, C_SURFACE, 245);
+        } else {
+            self.cv.fill(r, C_BASE);
+        }
         self.cv.round_rect(r, 6, C_CONTROL);
         self.text(x + 24, y + 22, "Несохранённый документ", C_STRONG);
         self.text(x + 24, y + 56, "Сохранить изменения перед закрытием?", C_SECONDARY);
@@ -1210,8 +1309,12 @@ impl<'a> Ui<'a> {
         let x = W - w - 24;
         let y = TOPBAR + 16;
         let r = Rect::new(x, y, w, h);
-        self.cv.blur_rect(r, 8);
-        self.cv.fill_alpha(r, C_SURFACE, 240);
+        if self.d.transparency {
+            self.cv.blur_rect(r, 8);
+            self.cv.fill_alpha(r, C_SURFACE, 240);
+        } else {
+            self.cv.fill(r, C_BASE);
+        }
         self.cv.round_rect(r, 6, C_CONTROL);
         let mut lines = [([0u8; 64], 0usize); 8];
         let mut k = 0usize;
@@ -1275,6 +1378,9 @@ impl<'a> Ui<'a> {
         }
         if self.d.show_metrics {
             self.draw_metrics();
+        }
+        if self.d.toast_len > 0 && time_ms() < self.d.toast_until {
+            self.draw_toast();
         }
         self.d.metrics.frames += 1;
         if full {
@@ -1504,17 +1610,23 @@ fn push_str(buf: &mut [u8], n: &mut usize, s: &str) {
     }
 }
 
-fn push_num(buf: &mut [u8], n: &mut usize, mut v: i64) {
+fn push_num(buf: &mut [u8], n: &mut usize, v: i64) {
     let mut tmp = [0u8; 24];
     let mut i = tmp.len();
-    if v == 0 {
+    let neg = v < 0;
+    let mut uv = v.unsigned_abs();
+    if uv == 0 {
         i -= 1;
         tmp[i] = b'0';
     }
-    while v > 0 && i > 0 {
+    while uv > 0 && i > 0 {
         i -= 1;
-        tmp[i] = b'0' + (v % 10) as u8;
-        v /= 10;
+        tmp[i] = b'0' + (uv % 10) as u8;
+        uv /= 10;
+    }
+    if neg && i > 0 {
+        i -= 1;
+        tmp[i] = b'-';
     }
     for b in &tmp[i..] {
         if *n < buf.len() {
@@ -1594,11 +1706,15 @@ impl<'a> Ui<'a> {
         let slot = (0..MAX_SESS).find(|i| !self.d.sessions[*i].used)?;
         let (out_r, out_w) = pipe();
         if out_r < 0 || out_w < 0 {
-            self.d.status_len = 0;
+            self.toast("Не удалось создать канал для терминала");
             return None;
         }
         let (in_r, in_w) = pipe();
         if in_r < 0 || in_w < 0 {
+            // Не оставляем открытые концы первого канала.
+            close(out_r as u64);
+            close(out_w as u64);
+            self.toast("Не удалось создать канал для терминала");
             return None;
         }
         let pid = fork();
@@ -1618,6 +1734,7 @@ impl<'a> Ui<'a> {
         if pid < 0 {
             close(out_r as u64);
             close(in_w as u64);
+            self.toast("Не удалось запустить процесс терминала");
             return None;
         }
         self.d.sessions[slot] = Session::empty();
@@ -1631,7 +1748,13 @@ impl<'a> Ui<'a> {
         let x = 90 + slot as i32 * 40;
         let y = TOPBAR + 40 + slot as i32 * 30;
         let i = self.open_window(Kind::Terminal, Rect::new(x, y, 760, 470));
-        if i < MAX_WIN {
+        if i >= MAX_WIN {
+            // Окна нет — закрываем сессию, иначе она навсегда занимает слот.
+            self.close_session(slot);
+            self.toast("Нет свободного окна для терминала");
+            return None;
+        }
+        {
             self.d.windows[i].session = slot;
             let mut t = [0u8; 32];
             let mut n = 0usize;
@@ -1654,8 +1777,12 @@ impl<'a> Ui<'a> {
         if s.read_fd >= 0 {
             close(s.read_fd as u64);
         }
-        if s.alive && s.pid != 0 {
-            kill(s.pid as u64, SIGTERM as u64);
+        if s.pid != 0 {
+            // Окно закрывается осознанно: SIGKILL гарантирует завершение и
+            // waitpid собирает зомби, не оставляя слот задачи занятым.
+            let pid = s.pid;
+            let _ = kill(pid as u64, SIGKILL as u64);
+            let _ = waitpid(pid as u64);
         }
         *s = Session::empty();
     }
@@ -1677,7 +1804,19 @@ impl<'a> Ui<'a> {
             }
             let n = read(fd as u64, &mut buf);
             if n <= 0 {
+                // EOF: дочерний процесс закрыл вывод (обычно завершился).
+                // Закрываем fd и собираем зомби, иначе слот задачи и ~1 МиБ
+                // адресного пространства остаются занятыми навсегда.
                 self.d.sessions[slot].alive = false;
+                let s = &mut self.d.sessions[slot];
+                if s.read_fd >= 0 {
+                    close(s.read_fd as u64);
+                    s.read_fd = -1;
+                }
+                if s.pid != 0 {
+                    let _ = waitpid(s.pid as u64);
+                    s.pid = 0;
+                }
                 break;
             }
             self.d.sessions[slot].feed(&buf[..n as usize]);
@@ -1756,6 +1895,9 @@ impl<'a> Ui<'a> {
                 if let Ok(p) = core::str::from_utf8(&path[..pl]) {
                     if self.d.editor.load(p) {
                         self.open_window(Kind::Editor, Rect::new(520, 120, 620, 520));
+                        self.toast("Файл открыт в редакторе");
+                    } else {
+                        self.toast("Не удалось прочитать файл");
                     }
                 }
             }
@@ -1788,6 +1930,9 @@ impl<'a> Ui<'a> {
                         self.d.prompt = 0;
                         self.d.editor.dirty = false;
                         self.close_window(w);
+                        self.toast("Файл сохранён");
+                    } else {
+                        self.toast("Не удалось сохранить файл");
                     }
                 }
                 b'n' | b'N' => {
@@ -1992,7 +2137,11 @@ impl<'a> Ui<'a> {
                 b'r' => self.d.procs.refresh(),
                 b'k' => {
                     if let Some(pid) = self.d.procs.selected_pid() {
-                        let _ = kill(pid as u64, SIGTERM as u64);
+                        if kill(pid as u64, SIGTERM as u64) == 0 {
+                            self.toast("Процесс завершён");
+                        } else {
+                            self.toast("Не удалось завершить процесс");
+                        }
                         self.d.procs.refresh();
                     }
                 }
@@ -2000,7 +2149,11 @@ impl<'a> Ui<'a> {
             },
             Kind::Editor => match key {
                 0x13 => {
-                    let _ = self.d.editor.save();
+                    if self.d.editor.save() >= 0 {
+                        self.toast("Файл сохранён");
+                    } else {
+                        self.toast("Не удалось сохранить файл");
+                    }
                 }
                 b'\n' => self.d.editor.insert(b'\n'),
                 0x08 | 0x7F => self.d.editor.backspace(),
@@ -2110,17 +2263,30 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
         CANVAS = Canvas::new(fb, fw as i32, fh as i32, (pitch / 4) as i32);
     }
 
+    let mono13 = load_font(
+        unsafe { core::ptr::addr_of_mut!(MONO_BUF) as *mut u8 },
+        32768,
+        "/bin/mono13.fnt",
+    );
+    let mono16 = load_font(
+        unsafe { core::ptr::addr_of_mut!(MONO16_BUF) as *mut u8 },
+        46000,
+        "/bin/mono16.fnt",
+    );
+    let sans18 = load_font(
+        unsafe { core::ptr::addr_of_mut!(SANS_BUF) as *mut u8 },
+        80000,
+        "/bin/sans18.fnt",
+    );
+    let sans22 = load_font(
+        unsafe { core::ptr::addr_of_mut!(SANS22_BUF) as *mut u8 },
+        115000,
+        "/bin/sans22.fnt",
+    );
+    let scale = config::DESKTOP_TEXT_SCALE;
     let fonts = Fonts {
-        mono: load_font(
-            unsafe { core::ptr::addr_of_mut!(MONO_BUF) as *mut u8 },
-            32768,
-            "/bin/mono13.fnt",
-        ),
-        sans: load_font(
-            unsafe { core::ptr::addr_of_mut!(SANS_BUF) as *mut u8 },
-            80000,
-            "/bin/sans18.fnt",
-        ),
+        mono: if scale >= 125 { mono16.or(mono13) } else { mono13.or(mono16) },
+        sans: if scale >= 125 { sans22.or(sans18) } else { sans18.or(sans22) },
         sans30: load_font(
             unsafe { core::ptr::addr_of_mut!(SANS30_BUF) as *mut u8 },
             210000,
@@ -2136,6 +2302,15 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
     let d = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP) };
     let cv = unsafe { &mut *core::ptr::addr_of_mut!(CANVAS) };
     let mut ui = Ui { cv, fonts: &fonts, d };
+    ui.d.object_loaded = unsafe {
+        uobj::load(
+            "/bin/object600.bin",
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(OBJ_BUF) as *mut u8,
+                uobj::BYTES,
+            ),
+        )
+    };
     ui.d.files.refresh();
     ui.d.procs.refresh();
     ui.d.transparency = true;

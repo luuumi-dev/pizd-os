@@ -19,7 +19,7 @@ pub extern "C" fn _start(argc: u64, argv: *const *const u8) -> ! {
         Some(n) => n,
         None => {
             print("edit file: ");
-            let r = read_line(&mut path_buf);
+            let r = readline(&mut path_buf);
             if r < 0 {
                 print_errno("read", r);
                 exit(1);
@@ -57,7 +57,7 @@ pub extern "C" fn _start(argc: u64, argv: *const *const u8) -> ! {
     let mut line = [0u8; 128];
     loop {
         print("> ");
-        let got = read_line(&mut line);
+        let got = readline(&mut line);
         if got < 0 {
             print("\naborted, nothing saved\n");
             exit(1);

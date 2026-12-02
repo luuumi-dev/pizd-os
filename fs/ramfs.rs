@@ -3,6 +3,8 @@ use crate::mm::kmalloc::{kfree, kmalloc};
 
 const MAX_FILES: usize = 32;
 const MAX_NAME: usize = 32;
+/// Верхний предел файла в RamFS: защищает кучу от разреженных записей.
+const MAX_FILE_SIZE: usize = 256 * 1024;
 
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum FileKind {
@@ -130,31 +132,34 @@ pub fn write_static(name: &str, data: &'static [u8], kind: FileKind) -> bool {
     if nb.is_empty() || nb.len() > MAX_NAME {
         return false;
     }
-    let mut fs = RAMFS.lock();
-    let slot = match fs.find_idx(name) {
-        Some(idx) => Some(idx),
-        None => fs.files.iter().position(|f| !f.used),
+    let mut old_ptr: *mut u8 = core::ptr::null_mut();
+    let ok = {
+        let mut fs = RAMFS.lock();
+        let slot = match fs.find_idx(name) {
+            Some(idx) => Some(idx),
+            None => fs.files.iter().position(|f| !f.used),
+        };
+        let Some(s) = slot else {
+            return false;
+        };
+        if fs.files[s].used && !fs.files[s].is_static {
+            old_ptr = fs.files[s].data;
+        }
+        let f = &mut fs.files[s];
+        f.used = true;
+        f.name[..nb.len()].copy_from_slice(nb);
+        f.name_len = nb.len();
+        f.kind = kind;
+        f.data = data.as_ptr() as *mut u8;
+        f.size = data.len();
+        f.cap = data.len();
+        f.is_static = true;
+        true
     };
-    let Some(s) = slot else {
-        return false;
-    };
-    // Если на месте статического файла был выделенный буфер, освобождаем его.
-    if fs.files[s].used && !fs.files[s].is_static && !fs.files[s].data.is_null() {
-        let old = fs.files[s].data;
-        drop(fs);
-        kfree(old);
-        fs = RAMFS.lock();
+    if !old_ptr.is_null() {
+        kfree(old_ptr);
     }
-    let f = &mut fs.files[s];
-    f.used = true;
-    f.name[..nb.len()].copy_from_slice(nb);
-    f.name_len = nb.len();
-    f.kind = kind;
-    f.data = data.as_ptr() as *mut u8;
-    f.size = data.len();
-    f.cap = data.len();
-    f.is_static = true;
-    true
+    ok
 }
 
 /// Копирует файл целиком. Частичное чтение не допускается: усечённый ELF
@@ -205,7 +210,23 @@ pub fn write_at(name: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
     if nb.is_empty() || nb.len() > MAX_NAME {
         return Err("bad name");
     }
-    let needed = offset + data.len();
+    let needed = offset
+        .checked_add(data.len())
+        .ok_or("invalid argument")?;
+    if needed > MAX_FILE_SIZE {
+        return Err("file too large for ramfs");
+    }
+
+    // Статические ресурсы (шрифты, объект хаба) только для чтения через
+    // open+write; иначе запись ушла бы прямо в .rodata ядра.
+    {
+        let fs = RAMFS.lock();
+        if let Some(idx) = fs.find_idx(name) {
+            if fs.files[idx].is_static {
+                return Err("read-only file");
+            }
+        }
+    }
 
     // Проверяем, хватает ли ёмкости; при нехватке выделяем буфер вне блокировки,
     // чтобы не нарушать порядок RAMFS -> HEAP.
@@ -247,6 +268,7 @@ pub fn write_at(name: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
                 }
                 fs.files[idx].data = new_ptr;
                 fs.files[idx].cap = cap;
+                fs.files[idx].is_static = false;
             } else {
                 let slot = fs.files.iter().position(|f| !f.used);
                 let Some(slot) = slot else {
@@ -269,6 +291,9 @@ pub fn write_at(name: &str, offset: usize, data: &[u8]) -> Result<usize, &'stati
 
     let mut fs = RAMFS.lock();
     let idx = fs.find_idx(name).ok_or("not found")?;
+    if fs.files[idx].is_static {
+        return Err("read-only file");
+    }
     unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), fs.files[idx].data.add(offset), data.len());
     }
@@ -356,10 +381,18 @@ pub fn seed() {
     write_file("upoll.elf", include_bytes!("../build/upoll.elf"), FileKind::Binary);
     write_file("ucrash.elf", include_bytes!("../build/ucrash.elf"), FileKind::Binary);
     write_file("ufb.elf", include_bytes!("../build/ufb.elf"), FileKind::Binary);
+    write_file("usectest.elf", include_bytes!("../build/usectest.elf"), FileKind::Binary);
 
     // Шрифтовые атласы лежат в .rodata: копия в куче не нужна.
     write_static("mono13.fnt", include_bytes!("../build/fonts/mono13.fnt"), FileKind::Binary);
+    write_static("mono16.fnt", include_bytes!("../build/fonts/mono16.fnt"), FileKind::Binary);
     write_static("sans18.fnt", include_bytes!("../build/fonts/sans18.fnt"), FileKind::Binary);
+    write_static("sans22.fnt", include_bytes!("../build/fonts/sans22.fnt"), FileKind::Binary);
     write_static("sans30.fnt", include_bytes!("../build/fonts/sans30.fnt"), FileKind::Binary);
     write_static("display64.fnt", include_bytes!("../build/fonts/display64.fnt"), FileKind::Binary);
+    write_static(
+        "object600.bin",
+        include_bytes!("../build/assets/object600.bin"),
+        FileKind::Binary,
+    );
 }

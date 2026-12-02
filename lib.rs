@@ -71,6 +71,11 @@ pub mod mm {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    unsafe {
+        arch::x86_64::io::cli();
+        // Если рабочий стол владел экраном, паника должна быть видна в тексте.
+        drivers::fb::force_restore_text();
+    }
     eprintk!("\n[KERNEL PANIC] {}\n", info);
     loop {
         unsafe {

@@ -146,7 +146,11 @@ fn user_path(ptr: u64, len: u64) -> Option<&'static str> {
         return None;
     }
     let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-    core::str::from_utf8(bytes).ok()
+    if core::str::from_utf8(bytes).is_err() {
+        return None;
+    }
+    // Копия в буфер задачи: дальнейший user_buf не будет алиасить этот &str.
+    crate::kernel::sched::store_path(bytes)
 }
 
 fn user_buf(ptr: u64, len: u64, need_write: bool) -> Option<&'static mut [u8]> {
@@ -421,21 +425,29 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         return;
                     };
                     let slot = sched::current_slot();
-                    match (
-                        crate::kernel::vfs::open_pipe(slot, id, false),
-                        crate::kernel::vfs::open_pipe(slot, id, true),
-                    ) {
-                        (Ok(read_fd), Ok(write_fd)) => {
-                            out[..4].copy_from_slice(&read_fd.to_le_bytes());
-                            out[4..8].copy_from_slice(&write_fd.to_le_bytes());
-                            tf.rax = 0;
-                        }
-                        _ => {
+                    let read_fd = match crate::kernel::vfs::open_pipe(slot, id, false) {
+                        Ok(fd) => fd,
+                        Err(_) => {
                             crate::kernel::pipe::close_reader(id);
                             crate::kernel::pipe::close_writer(id);
                             tf.rax = (-24i64) as u64;
+                            return;
                         }
-                    }
+                    };
+                    let write_fd = match crate::kernel::vfs::open_pipe(slot, id, true) {
+                        Ok(fd) => fd,
+                        Err(_) => {
+                            // Закрываем уже выданный read-fd, иначе слот fd
+                            // утекает при каждом неудачном pipe().
+                            let _ = crate::kernel::vfs::close(slot, read_fd);
+                            crate::kernel::pipe::close_writer(id);
+                            tf.rax = (-24i64) as u64;
+                            return;
+                        }
+                    };
+                    out[..4].copy_from_slice(&read_fd.to_le_bytes());
+                    out[4..8].copy_from_slice(&write_fd.to_le_bytes());
+                    tf.rax = 0;
                 }
                 abi::SYS_DUP2 => {
                     let slot = sched::current_slot();
@@ -515,8 +527,25 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 }
                 abi::SYS_FB => {
                     // SYS_FB(op, a, b, c)
+                    // Менять режим и отображать LFB может только один процесс.
+                    // Мёртвый владелец не блокирует следующий запуск.
+                    let pid = sched::current_pid();
+                    if matches!(tf.rdi, abi::FB_MAP | abi::FB_INIT | abi::FB_RESTORE) {
+                        let cur = crate::drivers::fb::owner();
+                        if cur != 0 && !sched::pid_alive(cur) {
+                            crate::drivers::fb::set_owner(0);
+                        }
+                        if !crate::drivers::fb::claim(pid) {
+                            tf.rax = (-1i64) as u64; // -EPERM
+                            return;
+                        }
+                    }
                     match tf.rdi {
                         abi::FB_INFO => {
+                            if tf.rdx < 16 {
+                                tf.rax = (-22i64) as u64;
+                                return;
+                            }
                             let Some(out) = user_buf(tf.rsi, 16, true) else {
                                 tf.rax = (-14i64) as u64;
                                 return;
@@ -541,6 +570,7 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         }
                         abi::FB_RESTORE => {
                             crate::drivers::fb::restore_text();
+                            crate::drivers::fb::set_owner(0);
                             crate::drivers::vga::redraw();
                             tf.rax = 0;
                         }
@@ -557,6 +587,10 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 }
                 abi::SYS_SYSINFO => {
                     // SYS_SYSINFO(buf, len) -> 0
+                    if tf.rsi < (abi::SI_WORDS * 8) as u64 {
+                        tf.rax = (-22i64) as u64; // -EINVAL
+                        return;
+                    }
                     let Some(out) = user_buf(tf.rdi, (abi::SI_WORDS * 8) as u64, true) else {
                         tf.rax = (-14i64) as u64;
                         return;
@@ -593,6 +627,16 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                             let w = ((packed >> 16) & 0xFF) as usize;
                             let h = ((packed >> 24) & 0xFF) as usize;
                             let count = tf.r10 as usize;
+                            // count ограничен экраном, поэтому count*2 не
+                            // переполняется. Без этого Ring 3 мог подсунуть
+                            // 2^63 и заставить ядро прочитать произвольную
+                            // физическую память как массив ячеек.
+                            let max_cells =
+                                crate::drivers::vga::COLS * crate::drivers::vga::ROWS;
+                            if count == 0 || count > max_cells || (tf.rdx & 1) != 0 {
+                                tf.rax = (-22i64) as u64;
+                                return;
+                            }
                             let Some(bytes) = user_buf(tf.rdx, (count * 2) as u64, false) else {
                                 tf.rax = (-14i64) as u64;
                                 return;
@@ -707,6 +751,23 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         Err(e) => fs_errno(e),
                     };
                 }
+                abi::SYS_READLINE => {
+                    // SYS_READLINE(fd, buf, len)
+                    let len = tf.rdx as usize;
+                    if len == 0 {
+                        tf.rax = 0;
+                        return;
+                    }
+                    let Some(out) = user_buf(tf.rsi, len as u64, true) else {
+                        tf.rax = (-14i64) as u64;
+                        return;
+                    };
+                    let slot = sched::current_slot();
+                    tf.rax = match crate::kernel::vfs::readline(slot, tf.rdi as u32, out) {
+                        Ok(n) => n as u64,
+                        Err(e) => fs_errno(e),
+                    };
+                }
                 abi::SYS_FREAD => {
                     // SYS_FREAD(path_ptr, path_len, buf, len)
                     let (Some(path), Some(out)) = (user_path(tf.rdi, tf.rsi), user_buf(tf.rdx, tf.r10, true))
@@ -740,9 +801,29 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                     tf.rax = sched::ps_lines(out) as u64;
                 }
                 abi::SYS_KILL => {
-                    // SYS_KILL(pid, sig) — sig=0 означает SIGTERM
+                    // SYS_KILL(pid, sig). sig=0 — проверка существования,
+                    // а не SIGTERM. Чужой процесс можно убить только если он
+                    // твой ребёнок; PID 1 и владелец дисплея защищены.
                     let pid = tf.rdi as u32;
-                    let sig = if tf.rsi == 0 { crate::abi::SIGTERM } else { tf.rsi as u32 };
+                    let sig = tf.rsi as u32;
+                    let caller = sched::current_pid();
+                    if sig == 0 {
+                        tf.rax = if sched::pid_alive(pid) { 0 } else { (-3i64) as u64 };
+                        return;
+                    }
+                    if pid == 0 || (pid == 1 && caller != 0) {
+                        tf.rax = (-1i64) as u64; // -EPERM
+                        return;
+                    }
+                    let owner = crate::drivers::fb::owner();
+                    if pid == owner && caller != 0 && caller != pid {
+                        tf.rax = (-1i64) as u64;
+                        return;
+                    }
+                    if caller != 0 && caller != pid && sched::parent_of(pid) != Some(caller) {
+                        tf.rax = (-1i64) as u64;
+                        return;
+                    }
                     tf.rax = if sched::send_signal(pid, sig) {
                         0
                     } else {
@@ -762,7 +843,8 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 abi::SYS_EXIT => {
                     // SYS_EXIT(code)
                     let pid = sched::current_pid();
-                    crate::printk!("[proc] PID {} exited (code={})\n", pid, tf.rdi as i64);
+                    unsafe { crate::drivers::fb::force_restore_text(); }
+            crate::printk!("[proc] PID {} exited (code={})\n", pid, tf.rdi as i64);
                     sched::exit_current(tf.rdi as i64);
                 }
                 abi::SYS_SPAWN => {
@@ -786,6 +868,10 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                 abi::SYS_WAITPID => {
                     // SYS_WAITPID(pid) -> код выхода или -ECHILD
                     let pid = tf.rdi as u32;
+                    if pid == 0 || pid == sched::current_pid() {
+                        tf.rax = (-22i64) as u64; // -EINVAL: нельзя ждать себя
+                        return;
+                    }
                     tf.rax = match sched::wait_for(pid) {
                         Some(code) => code as u64,
                         None => (-10i64) as u64,

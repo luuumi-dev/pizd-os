@@ -689,6 +689,15 @@ def desktop_test():
             out = vm.until(b'[desktop-dump]')
             assert b'[utui]' in out and b'[kworker' in out, out
 
+            # Опасные вызовы из чужого процесса должны отклоняться.
+            vm.send('run usectest.elf\n')
+            time.sleep(1.0)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'screen_blit_huge=-22' in out, out
+            assert b'fb_map_badva=-1' in out, out
+            assert b'fb_restore=-1' in out, out
+
             # Меню приложений.
             vm.send('\x91')
             time.sleep(0.4)

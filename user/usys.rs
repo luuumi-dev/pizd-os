@@ -42,6 +42,12 @@ pub fn read_line(buf: &mut [u8]) -> i64 {
     syscall3(SYS_READ, 0, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+/// Читает строку с fd 0 до '\n' (без него). В отличие от `read_line`, не
+/// считает частичное чтение из канала концом строки.
+pub fn readline(buf: &mut [u8]) -> i64 {
+    syscall3(SYS_READLINE, 0, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
 pub fn fread(path: &str, buf: &mut [u8]) -> i64 {
     syscall4(
         SYS_FREAD,
@@ -218,7 +224,8 @@ pub fn screen_dump(buf: &mut [u8]) -> i64 {
 /// Параметры framebuffer: (width, height, pitch, bpp) или None.
 pub fn fb_info() -> Option<(u32, u32, u32, u32)> {
     let mut fields = [0u32; 4];
-    let r = syscall3(SYS_FB, FB_INFO, fields.as_mut_ptr() as u64, 0);
+    // Длина буфера передаётся в rdx: ядро проверяет её до записи.
+    let r = syscall3(SYS_FB, FB_INFO, fields.as_mut_ptr() as u64, 16);
     if r < 0 {
         return None;
     }
