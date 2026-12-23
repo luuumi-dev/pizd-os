@@ -7,9 +7,6 @@ const PIC2_DATA: u16 = 0xA1;
 
 pub fn init() {
     unsafe {
-        let m1 = inb(PIC1_DATA);
-        let m2 = inb(PIC2_DATA);
-
         // ICW1: start init
         outb(PIC1_CMD, 0x11);
         io_wait();
@@ -35,7 +32,6 @@ pub fn init() {
         io_wait();
 
         // Unmask IRQ0 (timer) and IRQ1 (keyboard) only
-        let _ = (m1, m2);
         outb(PIC1_DATA, 0b1111_1100);
         outb(PIC2_DATA, 0b1111_1111);
     }

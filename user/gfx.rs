@@ -28,19 +28,23 @@ impl Rect {
     }
 }
 
-/// Цвет 0x00RRGGBB. Палитра строго ахроматическая: R=G=B.
-pub const C_DEEP: u32 = 0x000C0C0C;
-pub const C_BASE: u32 = 0x00111111;
-pub const C_SURFACE: u32 = 0x00181818;
-pub const C_RAISED: u32 = 0x00222222;
-pub const C_HOVER: u32 = 0x00303030;
-pub const C_QUIET: u32 = 0x00383838;
-pub const C_CONTROL: u32 = 0x00707070;
-pub const C_TEXT: u32 = 0x00EEEEEE;
-pub const C_SECONDARY: u32 = 0x00B8B8B8;
-pub const C_MUTED: u32 = 0x00999999;
-pub const C_STRONG: u32 = 0x00FFFFFF;
-pub const C_GHOST: u32 = 0x00242424;
+/// Цвет 0x00RRGGBB. Палитра paper-and-ink («Greek-noir yakuza» / постерный брутализм).
+pub const C_DEEP: u32 = 0x000F0C07;
+pub const C_BASE: u32 = 0x0016110B;
+pub const C_SURFACE: u32 = 0x001E170F;
+pub const C_RAISED: u32 = 0x00261E14;
+pub const C_HOVER: u32 = 0x0033291C;
+pub const C_QUIET: u32 = 0x003B3022;
+pub const C_CONTROL: u32 = 0x006E5E49;
+pub const C_TEXT: u32 = 0x00F3EDE1;
+pub const C_SECONDARY: u32 = 0x00E6DCCB;
+pub const C_MUTED: u32 = 0x009E917E;
+pub const C_STRONG: u32 = 0x00FAF6EE;
+pub const C_GHOST: u32 = 0x00241C13;
+pub const C_BRAND: u32 = 0x00E2342A;
+pub const C_GOLD: u32 = 0x00D9A441;
+pub const C_SHADOW: u32 = 0x00070503;
+pub const C_FLAME: u32 = 0x00FF9E64;
 
 pub fn gray(v: u32) -> u32 {
     let v = v.min(255);

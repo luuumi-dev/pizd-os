@@ -40,12 +40,16 @@ impl Pending {
 
 static PENDING: IrqSpinLock<Pending> = IrqSpinLock::new(Pending::new());
 
-/// Возвращает байт из UART без буферизации. Нужен таймеру, который забирает
-/// ввод из FIFO, чтобы Ctrl+C работал даже когда программа не читает консоль.
+/// Возвращает байт из UART и учитывает Ctrl+C до передачи байта потребителю:
+/// консоль может прочитать UART раньше таймера, минуя буфер ожидания.
 pub fn read_raw() -> Option<u8> {
     unsafe {
         if (inb(COM1 + 5) & 0x01) != 0 {
-            Some(inb(COM1))
+            let byte = inb(COM1);
+            if byte == 0x03 {
+                crate::kernel::sched::request_console_interrupt();
+            }
+            Some(byte)
         } else {
             None
         }

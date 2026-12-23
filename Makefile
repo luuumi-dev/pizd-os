@@ -17,6 +17,8 @@ $(BUILD)/sysconf_gen.rs: system.toml $(BUILD)/sysconf | $(BUILD)
 test: | $(BUILD)
 	rustc --edition 2021 --test tests/mouse_logic.rs -o $(BUILD)/mouse_tests
 	./$(BUILD)/mouse_tests
+	rustc --edition 2021 --test tests/serial_input.rs -o $(BUILD)/serial_tests
+	./$(BUILD)/serial_tests
 	rustc --edition 2021 --test tests/desktop_geometry.rs -o $(BUILD)/desktop_tests
 	./$(BUILD)/desktop_tests
 	rustc --edition 2021 --test tests/host_tests.rs -o $(BUILD)/host_tests
@@ -41,6 +43,8 @@ test: | $(BUILD)
 	./$(BUILD)/perm_tests
 	rustc --edition 2021 --test tests/dns_logic.rs -o $(BUILD)/dns_tests
 	./$(BUILD)/dns_tests
+	rustc --edition 2021 --test tests/udp_logic.rs -o $(BUILD)/udp_tests
+	./$(BUILD)/udp_tests --test-threads=1
 	rustc --edition 2021 --test tests/net_logic.rs -o $(BUILD)/net_tests
 	./$(BUILD)/net_tests --test-threads=1
 

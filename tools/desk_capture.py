@@ -104,14 +104,6 @@ try:
     send(b'\x95'); pump(1.0)
     shot('06_settings.ppm')
 
-    # Transparency off: Settings is focused, 't' toggles it, then open the
-    # launcher to show the opaque mode.
-    send(b't'); pump(0.4)
-    send(b'\x91'); pump(0.8)
-    shot('09_no_transparency.ppm')
-    send(b'\x1b'); pump(0.3)
-    send(b't'); pump(0.3)
-
     # A new terminal running a real command.
     send(b'\x0e'); pump(1.0)
     send(b'ps\n'); pump(1.0)

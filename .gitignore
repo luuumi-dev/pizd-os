@@ -1,2 +1,9 @@
 build/
 generations/
+
+# runtime artifacts
+demo-disk.raw
+demo-serial.log
+launcher-debug.log
+.demo.lock
+__pycache__/

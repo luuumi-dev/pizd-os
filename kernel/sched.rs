@@ -583,15 +583,17 @@ pub fn set_console_wait(waiting: bool) {
     s.tasks[cur].console_wait = waiting;
 }
 
-/// Читает ли программа на переднем плане консоль.
-fn foreground_reads_console() -> bool {
-    let s = SCHED.lock();
-    match s.fg_top() {
-        Some(pid) => s
-            .tasks
-            .iter()
-            .any(|t| t.pid == pid && t.console_wait),
-        None => false,
+/// Ctrl+C при чтении консоли отменяет строку; иначе прерывает переднюю задачу.
+pub fn request_console_interrupt() {
+    let should_interrupt = {
+        let s = SCHED.lock();
+        match s.fg_top() {
+            Some(pid) => !s.tasks.iter().any(|t| t.pid == pid && t.console_wait),
+            None => false,
+        }
+    };
+    if should_interrupt {
+        request_interrupt();
     }
 }
 
@@ -1027,19 +1029,10 @@ pub fn on_timer_tick() {
     // Забираем байты из UART в буфер: иначе Ctrl+C останется в FIFO и не
     // подействует, пока программа не начнёт читать консоль.
     while let Some(b) = crate::drivers::serial::read_raw() {
-        let foreground = {
-            let s = SCHED.lock();
-            s.fg_top().is_some()
-        };
         // Байт всегда попадает в буфер ввода: иначе при пакетной вставке
         // Ctrl+C обрабатывался бы раньше, чем оболочка успела войти в чтение,
         // и символ терялся бы вместе со строкой.
         crate::drivers::serial::push_pending(b);
-        // Дополнительно просим прерывание, если на переднем плане работает
-        // программа, которая консоль сейчас не читает.
-        if b == 0x03 && foreground && !foreground_reads_console() {
-            request_interrupt();
-        }
     }
 
     let should_sched = {

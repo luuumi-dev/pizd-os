@@ -330,6 +330,7 @@ struct Files {
     sel: usize,
     cwd: [u8; 64],
     cwd_len: usize,
+    error: i64,
 }
 
 impl Files {
@@ -342,6 +343,7 @@ impl Files {
             sel: 0,
             cwd: [0; 64],
             cwd_len: 0,
+            error: 0,
         }
     }
     fn cwd_str(&self) -> &str {
@@ -368,6 +370,7 @@ impl Files {
             core::str::from_utf8(&path[..n]).unwrap_or("/")
         };
         let r = list(cwd, &mut self.text);
+        self.error = if r < 0 { r } else { 0 };
         self.len = if r > 0 { r as usize } else { 0 };
         self.count = 0;
         let mut start = 0usize;
@@ -537,11 +540,8 @@ struct Desktop {
     prev_idle: u64,
     prev_total: u64,
     cpu_permille: i64,
-    transparency: bool,
-    reduced_motion: bool,
     last_clock: u32,
     show_metrics: bool,
-    hub_selected: usize,
     object_loaded: bool,
     toast: [u8; 80],
     toast_len: usize,
@@ -590,11 +590,8 @@ static mut DESKTOP: Desktop = Desktop {
     prev_idle: 0,
     prev_total: 0,
     cpu_permille: 0,
-    transparency: true,
-    reduced_motion: false,
     last_clock: 0xFFFF_FFFF,
     show_metrics: false,
-    hub_selected: 0,
     object_loaded: false,
     toast: [0; 80],
     toast_len: 0,
@@ -638,15 +635,20 @@ impl<'a> Ui<'a> {
 
     fn draw_taskbar(&mut self) {
         self.cv.fill(Rect::new(0, H-42, W, 42), C_BASE);
-        self.cv.hline(0,W,H-42,C_QUIET);
+        self.cv.hline(0, W, H-42, C_QUIET);
         let mut slot = 0;
         for i in 0..MAX_WIN {
             let win = self.d.windows[i];
             if !win.used { continue; }
-            let r = Rect::new(12+slot*154,H-36,148,30);
-            self.cv.fill(r, if self.d.focus==i && !win.minimized && self.d.view==View::Desktop { C_HOVER } else { C_SURFACE });
-            self.mono_text(r.x+10,r.y+9,win.kind.title(),if win.minimized { C_MUTED } else { C_TEXT });
-            if !win.minimized { self.cv.hline(r.x+8,r.x+r.w-8,H-4,C_CONTROL); }
+            let r = Rect::new(12+slot*154, H-36, 148, 30);
+            let is_focus = self.d.focus==i && !win.minimized && self.d.view==View::Desktop;
+            self.cv.fill(r, if is_focus { C_HOVER } else { C_SURFACE });
+            self.cv.rect(r, if is_focus { C_CONTROL } else { C_QUIET });
+            self.mono_text(r.x+10, r.y+9, win.kind.title(), if win.minimized { C_MUTED } else { C_TEXT });
+            if !win.minimized {
+                let seam = if is_focus { C_BRAND } else { C_GOLD };
+                self.cv.fill(Rect::new(r.x+1, r.y+r.h-3, r.w-2, 2), seam);
+            }
             slot += 1;
         }
     }
@@ -794,10 +796,6 @@ impl<'a> Ui<'a> {
                     self.d.procs.sel=(first+((y-c.y-14)/lh) as usize).min(self.d.procs.count().saturating_sub(1));
                 }
             }
-            Kind::Settings => {
-                if Rect::new(c.x+16,c.y+44,270,34).contains(x,y) { self.on_key(b't'); }
-                if Rect::new(c.x+16,c.y+88,270,34).contains(x,y) { self.on_key(b'm'); }
-            }
             _ => {}
         }
         true
@@ -885,27 +883,11 @@ impl<'a> Ui<'a> {
         let w = (tw + 32).min(460);
         let h = 40;
         let r = Rect::new(W - w - 24, H - h - 56, w, h);
-        if self.d.transparency {
-            self.cv.blur_rect(r, 10);
-            self.cv.fill_alpha(r, C_SURFACE, 240);
-        } else {
-            self.cv.fill(r, C_BASE);
-        }
-        self.cv.round_rect(r, 4, C_CONTROL);
+        self.cv.fill(Rect::new(r.x + 3, r.y + 3, r.w, r.h), C_SHADOW);
+        self.cv.fill(r, C_BASE);
+        self.cv.rect(r, C_GOLD);
+        self.cv.fill(Rect::new(r.x + 1, r.y + 1, 3, r.h - 2), C_BRAND);
         self.mono_text(r.x + 16, r.y + 12, text, C_TEXT);
-    }
-
-    fn acrylic(&mut self, r: Rect, alpha: u32, radius: i32) {
-        if self.d.transparency {
-            // Настоящее размытие подложки, а не просто полупрозрачная плашка.
-            self.cv.blur_rect(r, 8);
-            self.cv.fill_alpha(r, C_SURFACE, alpha);
-        } else {
-            self.cv.fill(r, C_BASE);
-        }
-        self.cv.round_rect(r, radius, C_QUIET);
-        // Слабый верхний блик.
-        self.cv.hline(r.x + radius, r.x + r.w - 1 - radius, r.y, C_HOVER);
     }
 
     // --- фон и верхняя панель --------------------------------------------
@@ -926,11 +908,11 @@ impl<'a> Ui<'a> {
             uobj::draw(self.cv, 630, 100, data);
         } else { dithered_object(self.cv, 930, 400, 300); }
         if let Some(f) = self.display() { f.draw(self.cv, 50, 100, "pizd", C_GHOST); }
-        self.mono_text(54, 185, "МОНОХРОМНАЯ РАБОЧАЯ СТАНЦИЯ", C_MUTED);
     }
 
     fn draw_topbar(&mut self) {
         self.cv.fill(Rect::new(0, 0, W, TOPBAR), C_BASE);
+        self.cv.fill(Rect::new(0, 0, 3, TOPBAR), C_BRAND);
         self.cv.hline(0, W, TOPBAR - 1, C_QUIET);
         self.action_button(8, 5, 144, "ПРИЛОЖЕНИЯ");
         self.mono_text(174, 15, "ХАБ", C_SECONDARY);
@@ -978,7 +960,7 @@ impl<'a> Ui<'a> {
         if let Some(f) = self.sans30() {
             f.draw(self.cv, 56, 236, "рабочая станция", C_SECONDARY);
         }
-        self.text(58, 288, "Монохромный точечный рабочий стол.", C_MUTED);
+        self.text(58, 288, "Точечный рабочий стол.", C_MUTED);
         self.text(58, 312, "Реальные процессы, файлы и измерения.", C_MUTED);
 
         // Метка системы.
@@ -1002,9 +984,9 @@ impl<'a> Ui<'a> {
 
         // Соединительные линии с точками на концах.
         self.cv.line(360, 430, 760, 400, C_QUIET);
-        self.cv.dot(760, 400, 5, C_TEXT);
+        self.cv.dot(760, 400, 5, C_BRAND);
         self.cv.line(360, 560, 720, 520, C_QUIET);
-        self.cv.dot(720, 520, 5, C_TEXT);
+        self.cv.dot(720, 520, 5, C_BRAND);
 
         // Точечный объект: предварительно посчитанный ассет, не генерация
         // шума на каждый кадр. Если файла нет — процедурный запасной путь.
@@ -1049,7 +1031,9 @@ impl<'a> Ui<'a> {
 
     fn action_button(&mut self, x: i32, y: i32, w: i32, label: &str) {
         let r = Rect::new(x, y, w, 34);
-        self.cv.round_rect(r, 4, C_CONTROL);
+        self.cv.fill(Rect::new(r.x + 2, r.y + 2, r.w, r.h), C_SHADOW);
+        self.cv.fill(r, C_SURFACE);
+        self.cv.rect(r, C_CONTROL);
         if let Some(f) = self.mono() {
             f.draw_center(self.cv, x + w / 2, y + 10, label, C_TEXT);
         }
@@ -1173,36 +1157,29 @@ impl<'a> Ui<'a> {
         }
         let tw = time_ms();
         let r = win.r;
-        let border = if focused { C_CONTROL } else { 0x00484848 };
-        // Терминал и редактор по гайду почти непрозрачны (alpha 0.96–1.0,
-        // blur 0–6). Делаем их действительно непрозрачными: это и читаемее,
-        // и в разы дешевле — по ним идёт основной поток вывода.
-        // Пока весь композитор программный, окна непрозрачны: так кадр
-        // остаётся отзывчивым. Настоящее размытие оставлено меню, метрикам и
-        // модальным поверхностям — там оно заметно и не гоняется каждый кадр.
-        let opaque = true;
-        if opaque {
-            self.cv.fill(r, C_BASE);
-            self.cv.round_rect(r, 6, border);
-            self.cv.hline(r.x + 6, r.x + r.w - 7, r.y, C_HOVER);
-            self.cv.fill(Rect::new(r.x + 1, r.y + 1, r.w - 2, 34), C_RAISED);
-        } else {
-            self.cv.fill_alpha(Rect::new(r.x + 6, r.y + 8, r.w, r.h), 0x00000000, 90);
-            self.acrylic(r, 220, 6);
-            self.cv.round_rect(r, 6, border);
-            self.cv.fill_alpha(Rect::new(r.x + 1, r.y + 1, r.w - 2, 34), C_RAISED, 200);
+        let border = if focused { C_CONTROL } else { C_QUIET };
+        // Постерный брутализм (Greek-noir yakuza): острые углы (radius: 0),
+        // тонкая рамка 1px, жёсткая смещённая тень без блюра и градиентов.
+        self.cv.fill(Rect::new(r.x + 6, r.y + 6, r.w, r.h), C_SHADOW);
+        self.cv.fill(r, C_BASE);
+        self.cv.rect(r, border);
+        self.cv.fill(Rect::new(r.x + 1, r.y + 1, r.w - 2, 34), C_RAISED);
+        if focused {
+            self.cv.fill(Rect::new(r.x + 1, r.y + 1, r.w - 2, 2), C_BRAND);
         }
         self.cv.hline(r.x + 1, r.x + r.w - 2, r.y + 34, C_QUIET);
         let t = win.title_str();
         if let Some(f) = self.mono() {
-            f.draw(self.cv, r.x + 16, r.y + 11, t, if focused { C_STRONG } else { C_SECONDARY });
+            f.draw(self.cv, r.x + 20, r.y + 11, t, if focused { C_STRONG } else { C_SECONDARY });
         }
-        self.cv.dot(r.x + 10, r.y + 17, 3, if focused { C_STRONG } else { C_QUIET });
-        // Crisp pixel icons for minimize, maximize/restore, and close (no missing Unicode glyphs).
+        self.cv.dot(r.x + 11, r.y + 17, 3, if focused { C_BRAND } else { C_QUIET });
+        // Crisp pixel icons for minimize, maximize/restore, and close (0-radius hairline buttons).
         let bx0 = r.x + r.w - 96;
-        let by = r.y + 2;
+        let by = r.y + 3;
         for off in [96, 64, 32] {
-            self.cv.fill(Rect::new(r.x + r.w - off, by, 30, 30), C_SURFACE);
+            let br = Rect::new(r.x + r.w - off, by, 30, 30);
+            self.cv.fill(br, C_SURFACE);
+            self.cv.rect(br, C_QUIET);
         }
         // Minimize: horizontal bar
         self.cv.hline(bx0 + 10, bx0 + 21, by + 20, C_TEXT);
@@ -1217,11 +1194,11 @@ impl<'a> Ui<'a> {
             self.cv.rect(Rect::new(bx1 + 9, by + 10, 12, 11), C_TEXT);
             self.cv.hline(bx1 + 9, bx1 + 21, by + 11, C_TEXT);
         }
-        // Close: X
+        // Close: vermilion X
         let bx2 = r.x + r.w - 32;
-        self.cv.line(bx2 + 10, by + 10, bx2 + 20, by + 20, C_TEXT);
-        self.cv.line(bx2 + 20, by + 10, bx2 + 10, by + 20, C_TEXT);
-        self.cv.line(r.x+r.w-14,r.y+r.h-5,r.x+r.w-5,r.y+r.h-14,C_MUTED);
+        self.cv.line(bx2 + 10, by + 10, bx2 + 20, by + 20, C_BRAND);
+        self.cv.line(bx2 + 20, by + 10, bx2 + 10, by + 20, C_BRAND);
+        self.cv.line(r.x+r.w-14, r.y+r.h-5, r.x+r.w-5, r.y+r.h-14, if focused { C_GOLD } else { C_MUTED });
 
         let content = Rect::new(r.x + 1, r.y + 35, r.w - 2, r.h - 36);
         if content.w <= 0 || content.h <= 0 {
@@ -1297,7 +1274,18 @@ impl<'a> Ui<'a> {
         self.mono_text(c.x + 12, c.y + 10, cwd, C_STRONG);
         self.cv.hline(c.x + 12, c.x + c.w - 12, c.y + 30, C_QUIET);
         let (_, lh) = self.cell_metrics();
-        if self.d.files.count == 0 {
+        if self.d.files.error != 0 {
+            self.text(c.x + 16, c.y + 48, "Не удалось прочитать каталог", C_TEXT);
+            let reason = match self.d.files.error {
+                -5 => "Диск недоступен или не смонтирован.",
+                -13 => "Нет доступа к этому каталогу.",
+                -2 => "Каталог не найден.",
+                -20 => "Этот путь не является каталогом.",
+                _ => "Ошибка чтения файловой системы.",
+            };
+            self.text(c.x + 16, c.y + 78, reason, C_SECONDARY);
+            self.mono_text(c.x + 16, c.y + 112, "r — повторить   / — корень", C_MUTED);
+        } else if self.d.files.count == 0 {
             self.text(c.x + 16, c.y + 48, "Каталог пуст.", C_MUTED);
         }
         let rows = ((c.h - 68) / lh).max(1) as usize;
@@ -1327,7 +1315,7 @@ impl<'a> Ui<'a> {
         self.mono_text(
             c.x + 12,
             c.y + c.h - 22,
-            "ОТКРЫТЬ (Enter)     ОБНОВИТЬ (r)",
+            "Открыть (Enter)   Обновить (r)   / Корень",
             C_MUTED,
         );
     }
@@ -1440,11 +1428,10 @@ impl<'a> Ui<'a> {
     }
 
     fn draw_settings(&mut self, c: Rect) {
-        self.text(c.x+16,c.y+12,"Монохромный рабочий стол",C_TEXT);
-        self.action_button(c.x+16,c.y+44,270,if self.d.transparency { "АКРИЛ: ВКЛЮЧЁН" } else { "АКРИЛ: ВЫКЛЮЧЕН" });
-        self.action_button(c.x+16,c.y+88,270,if self.d.reduced_motion { "ДВИЖЕНИЕ: УМЕНЬШЕНО" } else { "ДВИЖЕНИЕ: ОБЫЧНОЕ" });
-        self.mono_text(c.x+16,c.y+140,"Параметры сеанса; t / m переключить",C_MUTED);
-        self.mono_text(c.x+16,c.y+166,"Постоянные настройки: system.toml",C_MUTED);
+        self.text(c.x+16,c.y+12,"Оформление",C_TEXT);
+        self.text(c.x+16,c.y+48,"Непрозрачные окна",C_SECONDARY);
+        self.mono_text(c.x+16,c.y+82,"Без размытия и анимаций",C_MUTED);
+        self.mono_text(c.x+16,c.y+126,"Настройки сборки: system.toml",C_MUTED);
     }
 
     fn draw_help(&mut self, c: Rect) {
@@ -1479,13 +1466,10 @@ impl<'a> Ui<'a> {
         let x = (W - w) / 2;
         let y = 120;
         let r = Rect::new(x, y, w, h);
-        if self.d.transparency {
-            self.cv.blur_rect(r, 12);
-            self.cv.fill_alpha(r, C_SURFACE, 235);
-        } else {
-            self.cv.fill(r, C_BASE);
-        }
-        self.cv.round_rect(r, 6, C_CONTROL);
+        self.cv.fill(Rect::new(r.x + 6, r.y + 6, r.w, r.h), C_SHADOW);
+        self.cv.fill(r, C_BASE);
+        self.cv.rect(r, C_CONTROL);
+        self.cv.fill(Rect::new(x + 1, y + 1, w - 2, 2), C_BRAND);
         self.mono_text(x + 20, y + 16, "МЕНЮ", C_MUTED);
         // Поиск.
         let q = {
@@ -1496,8 +1480,9 @@ impl<'a> Ui<'a> {
         };
         let qn = self.d.launcher_len;
         let qs = core::str::from_utf8(&q[..qn]).unwrap_or("");
-        self.cv.fill(Rect::new(x + 20, y + 44, w - 40, 32), C_BASE);
-        self.cv.round_rect(Rect::new(x + 20, y + 44, w - 40, 32), 4, C_QUIET);
+        let search_r = Rect::new(x + 20, y + 44, w - 40, 32);
+        self.cv.fill(search_r, C_DEEP);
+        self.cv.rect(search_r, C_QUIET);
         let shown = if qn == 0 { "поиск…" } else { qs };
         self.mono_text(x + 30, y + 52, shown, if qn == 0 { C_MUTED } else { C_TEXT });
         let filtered = self.launcher_filter();
@@ -1508,10 +1493,16 @@ impl<'a> Ui<'a> {
             }
             let sel = k == self.d.launcher_sel;
             if sel {
-                self.cv.fill_alpha(Rect::new(x + 14, yy - 3, w - 28, 30), C_HOVER, 230);
+                let row_r = Rect::new(x + 14, yy - 3, w - 28, 30);
+                self.cv.fill(row_r, C_HOVER);
+                self.cv.fill(Rect::new(row_r.x, row_r.y, 3, row_r.h), C_BRAND);
             }
             self.mono_text(x + 28, yy + 4, item, if sel { C_STRONG } else { C_SECONDARY });
             yy += 34;
+        }
+        if !filtered.iter().any(|visible| *visible) {
+            self.text(x + 28, y + 112, "Ничего не найдено", C_TEXT);
+            self.mono_text(x + 28, y + 144, "Измените запрос или нажмите Esc", C_MUTED);
         }
         self.mono_text(x + 20, y + h - 28, "Enter открыть   Esc закрыть", C_MUTED);
     }
@@ -1535,13 +1526,10 @@ impl<'a> Ui<'a> {
         let x = (W - w) / 2;
         let y = (H - h) / 2;
         let r = Rect::new(x, y, w, h);
-        if self.d.transparency {
-            self.cv.blur_rect(r, 10);
-            self.cv.fill_alpha(r, C_SURFACE, 245);
-        } else {
-            self.cv.fill(r, C_BASE);
-        }
-        self.cv.round_rect(r, 6, C_CONTROL);
+        self.cv.fill(Rect::new(r.x + 6, r.y + 6, r.w, r.h), C_SHADOW);
+        self.cv.fill(r, C_BASE);
+        self.cv.rect(r, C_GOLD);
+        self.cv.fill(Rect::new(x + 1, y + 1, w - 2, 2), C_GOLD);
         self.text(x + 24, y + 22, "Несохранённый документ", C_STRONG);
         self.text(x + 24, y + 56, "Сохранить изменения перед закрытием?", C_SECONDARY);
         self.action_button(x + 16, y + 112, 132, "СОХРАНИТЬ");
@@ -1556,13 +1544,10 @@ impl<'a> Ui<'a> {
         let x = W - w - 24;
         let y = TOPBAR + 16;
         let r = Rect::new(x, y, w, h);
-        if self.d.transparency {
-            self.cv.blur_rect(r, 8);
-            self.cv.fill_alpha(r, C_SURFACE, 240);
-        } else {
-            self.cv.fill(r, C_BASE);
-        }
-        self.cv.round_rect(r, 6, C_CONTROL);
+        self.cv.fill(Rect::new(r.x + 6, r.y + 6, r.w, r.h), C_SHADOW);
+        self.cv.fill(r, C_BASE);
+        self.cv.rect(r, C_CONTROL);
+        self.cv.fill(Rect::new(x + 1, y + 1, w - 2, 2), C_BRAND);
         let mut lines = [([0u8; 64], 0usize); 8];
         let mut k = 0usize;
         add_line(&mut lines, &mut k, "старт ", self.d.metrics.startup_ms as i64, " мс");
@@ -1658,6 +1643,14 @@ impl<'a> Ui<'a> {
         push_num(&mut b, &mut n, self.d.pointer_buttons as i64);
         push_str(&mut b, &mut n, "\nlauncher=");
         push_num(&mut b, &mut n, if self.d.launcher { 1 } else { 0 });
+        push_str(&mut b, &mut n, "\nlauncher_matches=");
+        push_num(&mut b, &mut n, self.launcher_filter().iter().filter(|visible| **visible).count() as i64);
+        push_str(&mut b, &mut n, "\nfiles_path=");
+        push_str(&mut b, &mut n, self.d.files.cwd_str());
+        push_str(&mut b, &mut n, "\nfiles_error=");
+        push_num(&mut b, &mut n, self.d.files.error);
+        push_str(&mut b, &mut n, "\nfiles_count=");
+        push_num(&mut b, &mut n, self.d.files.count as i64);
         push_str(&mut b, &mut n, "\nmetrics_shown=");
         push_num(&mut b, &mut n, if self.d.show_metrics { 1 } else { 0 });
         push_str(&mut b, &mut n, "\n");
@@ -1783,7 +1776,7 @@ impl<'a> Ui<'a> {
             Kind::Files => push_str(&mut b, &mut n, "Файлы: Enter открыть, r обновить"),
             Kind::Editor => push_str(&mut b, &mut n, "Редактор: Ctrl+S сохранить"),
             Kind::Procs => push_str(&mut b, &mut n, "Процессы: k завершить"),
-            Kind::Settings => push_str(&mut b, &mut n, "Настройки: t прозрачность"),
+            Kind::Settings => push_str(&mut b, &mut n, "Оформление рабочего стола"),
             Kind::Help => push_str(&mut b, &mut n, "Справка"),
         }
         self.d.status_len = n.min(b.len());
@@ -2391,7 +2384,10 @@ impl<'a> Ui<'a> {
                 }
                 b'\n' => self.files_enter(),
                 b'r' => self.d.files.refresh(),
-                b't' => self.d.transparency = !self.d.transparency,
+                b'/' => {
+                    self.d.files.set_cwd("/");
+                    self.d.files.refresh();
+                },
                 _ => {}
             },
             Kind::Procs => match key {
@@ -2435,11 +2431,7 @@ impl<'a> Ui<'a> {
                 k if k >= 0x20 && k < 0x7F => self.d.editor.insert(k),
                 _ => {}
             },
-            Kind::Settings => match key {
-                b't' => self.d.transparency = !self.d.transparency,
-                b'm' => self.d.reduced_motion = !self.d.reduced_motion,
-                _ => {}
-            },
+            Kind::Settings => {},
             Kind::Help => {}
         }
     }
@@ -2581,7 +2573,6 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
     };
     ui.d.files.refresh();
     ui.d.procs.refresh();
-    ui.d.transparency = true;
 
     // Стартовый терминал, чтобы рабочий стол был живым сразу.
     ui.open_terminal();

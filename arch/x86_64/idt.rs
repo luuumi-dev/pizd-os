@@ -170,6 +170,11 @@ fn user_buf(ptr: u64, len: u64, need_write: bool) -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
 }
 
+fn user_args(ptr: u64, len: u64) -> Result<&'static str, u64> {
+    let bytes = user_buf(ptr, len, false).ok_or((-14i64) as u64)?;
+    core::str::from_utf8(bytes).map_err(|_| (-22i64) as u64)
+}
+
 #[no_mangle]
 pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
     match tf.vector {
@@ -318,9 +323,12 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         tf.rax = (-14i64) as u64;
                         return;
                     };
-                    let args = match user_buf(tf.rdx, tf.r10, false) {
-                        Some(bytes) => core::str::from_utf8(bytes).unwrap_or(""),
-                        None => "",
+                    let args = match user_args(tf.rdx, tf.r10) {
+                        Ok(args) => args,
+                        Err(errno) => {
+                            tf.rax = errno;
+                            return;
+                        }
                     };
                     let mut argv: [&str; crate::kernel::exec::MAX_ARGV] =
                         [""; crate::kernel::exec::MAX_ARGV];
@@ -926,9 +934,12 @@ pub extern "C" fn rust_trap_handler(tf: &mut TrapFrame) {
                         tf.rax = (-14i64) as u64;
                         return;
                     };
-                    let args = match user_buf(tf.rdx, tf.r10, false) {
-                        Some(bytes) => core::str::from_utf8(bytes).unwrap_or(""),
-                        None => "",
+                    let args = match user_args(tf.rdx, tf.r10) {
+                        Ok(args) => args,
+                        Err(errno) => {
+                            tf.rax = errno;
+                            return;
+                        }
                     };
                     let mut argv: [&str; crate::kernel::exec::MAX_ARGV] =
                         [""; crate::kernel::exec::MAX_ARGV];

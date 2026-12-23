@@ -1,7 +1,7 @@
 //! UDP поверх IPv4: отправка и приём дейтаграмм.
 
 use crate::arch::x86_64::pit;
-use crate::net::{handle, recv_until, route_mac, send_ip, Incoming};
+use crate::net::{recv_until, route_mac, send_ip, MAX_IP_PAYLOAD};
 
 pub const PROTO_UDP: u8 = 17;
 
@@ -12,8 +12,11 @@ pub fn send(
     dst_port: u16,
     payload: &[u8],
 ) -> Result<(), &'static str> {
+    if payload.len() > MAX_IP_PAYLOAD - 8 {
+        return Err("payload too large");
+    }
     let mac = route_mac(dst_ip)?;
-    let mut packet = [0u8; 1500];
+    let mut packet = [0u8; MAX_IP_PAYLOAD];
     let len = 8 + payload.len();
     packet[0..2].copy_from_slice(&src_port.to_be_bytes());
     packet[2..4].copy_from_slice(&dst_port.to_be_bytes());
@@ -44,17 +47,19 @@ pub fn recv(
         }
         let ip = &data[14..];
         let ihl = ((ip[0] & 0x0F) as usize) * 4;
-        if ihl < 20 || ip[9] != PROTO_UDP || data.len() < 14 + ihl + 8 {
+        let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        if ip[0] >> 4 != 4 || ihl < 20 || ip[9] != PROTO_UDP
+            || total < ihl + 8 || total > ip.len() {
             continue;
         }
-        let udp = &data[14 + ihl..];
+        let udp = &ip[ihl..total];
         let dst = u16::from_be_bytes([udp[2], udp[3]]);
         if dst != port {
             continue;
         }
         let src_port = u16::from_be_bytes([udp[0], udp[1]]);
         let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-        if ulen < 8 {
+        if ulen < 8 || ulen > udp.len() {
             continue;
         }
         let payload_len = (ulen - 8).min(out.len());
@@ -65,6 +70,3 @@ pub fn recv(
     }
     None
 }
-
-#[allow(dead_code)]
-fn unused(_: Incoming) {}

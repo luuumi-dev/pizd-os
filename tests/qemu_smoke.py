@@ -156,11 +156,78 @@ def main():
         assert disk.read_bytes() == data
         print('PASS: VirtIO read/write, bounds, persistence across reboot, read-only disk, adjacent sectors intact')
 
+    argument_validation_test()
     filesystem_test()
     network_test()
     stack_guard_test()
     desktop_test()
+    desktop_empty_states_test()
     framebuffer_test()
+
+
+def argument_validation_test():
+    vm = VM('argument-validation')
+    try:
+        vm.boot()
+        vm.to_kernel()
+        out = vm.command('run usectest.elf args')
+        for label in (b'spawn', b'exec'):
+            assert label + b'ptr=-14' in out, out
+            assert label + b'utf8=-22' in out, out
+            assert label + b'empty=-2' in out, out
+        assert b'hello from Rust Ring 3!' in out, out
+        assert b'spawn_empty_status=0' in out, out
+    finally:
+        vm.close()
+    print('PASS: spawn/exec reject invalid argument pointers and UTF-8, preserve empty arguments')
+
+
+def desktop_empty_states_test():
+    with tempfile.TemporaryDirectory(prefix='qemu-empty-states-') as temp:
+        disk = Path(temp) / 'disk.raw'
+        with disk.open('wb') as f:
+            f.truncate(2 * 1024 * 1024)
+        vm = VM('desktop-empty-states', disk)
+        try:
+            vm.boot()
+            def keys(data):
+                vm.send(data)
+                time.sleep(0.35)
+                out, _ = desktop_state(vm)
+                return out
+
+            # /mnt exists in the root but this disk is not formatted yet.
+            keys('\x92')
+            keys('\x81\x81')
+            out = keys('\n')
+            assert b'files_path=/mnt' in out, out
+            assert b'files_error=-5' in out and b'files_count=0' in out, out
+            out = keys('r')
+            assert b'files_error=-5' in out, out
+            # A failed directory does not trap navigation; root succeeds again.
+            out = keys('/')
+            assert b'files_path=/' in out and b'files_error=0' in out, out
+            assert b'files_count=3' in out, out
+
+            # No search matches is explicit, and Enter must not launch a hidden item.
+            out = keys('\x91zzzznomatch')
+            assert b'launcher_matches=0' in out, out
+            out = keys('\n')
+            assert b'launcher=1' in out and b'launcher_matches=0' in out, out
+            keys('\x1b')
+
+            vm.to_kernel()
+            assert b'RUSTFS created' in vm.command('mkfs')
+            vm.send('run utui.elf\n')
+            vm.until(b'[desktop ready]')
+            keys('\x92')
+            keys('\x81\x81')
+            out = keys('\n')
+            assert b'files_path=/mnt' in out, out
+            assert b'files_error=0' in out and b'files_count=0' in out, out
+        finally:
+            vm.close()
+    print('PASS: directory errors differ from empty folders, refresh/root recovery, empty launcher search')
 
 
 def screendump(vm, path, timeout=5):
@@ -797,11 +864,11 @@ def desktop_test():
         try:
             # Загрузка ведёт прямо в графический рабочий стол.
             vm.boot()
-            # Настоящий кадр гостя: монохромный, тёмный, с яркими глифами.
+            # Настоящий кадр гостя: палитра paper-and-ink с акцентами киновари и золота.
             screendump(vm, shot)
             w, h, bright, chromatic, dark = ppm_stats(shot)
             assert (w, h) == (1280, 800), (w, h)
-            assert chromatic == 0, f'{chromatic} chromatic pixels in a monochrome UI'
+            assert chromatic > 0, 'expected paper-and-ink / vermilion palette'
             assert bright > 2000, bright
             assert dark > w * h // 2, dark
             vm.to_kernel()
@@ -896,7 +963,7 @@ def desktop_test():
             w2, h2, bright2, chrom2, dark2 = ppm_stats(after)
             assert (w2, h2) == (1280, 800), (w2, h2)
             assert bright2 > 1000, bright2
-            assert chrom2 == 0, chrom2
+            assert chrom2 > 0, chrom2
 
             # Ctrl+C в терминале должен прервать передний процесс.
             vm.send('run spin.elf\n'); time.sleep(1.0)

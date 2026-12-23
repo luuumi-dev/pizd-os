@@ -17,8 +17,32 @@ fn kv(label: &str, v: i64) {
     print(" ");
 }
 
+fn argument_validation() -> ! {
+    // A missing executable keeps execve in this image even on a broken kernel.
+    let missing = "/bin/args-missing.elf";
+    let invalid_utf8 = [0xffu8];
+    for (number, label) in [(SYS_SPAWN, "spawn"), (SYS_EXECVE, "exec")] {
+        print(label);
+        kv("ptr=", syscall4(number, missing.as_ptr() as u64, missing.len() as u64, 0, 1));
+        print(label);
+        kv("utf8=", syscall4(number, missing.as_ptr() as u64, missing.len() as u64,
+                            invalid_utf8.as_ptr() as u64, 1));
+        print(label);
+        kv("empty=", syscall4(number, missing.as_ptr() as u64, missing.len() as u64, 0, 0));
+    }
+    let hello = "/bin/hello.elf";
+    let pid = syscall4(SYS_SPAWN, hello.as_ptr() as u64, hello.len() as u64, 0, 0);
+    kv("spawn_empty_status=", if pid >= 0 { waitpid(pid as u64) } else { pid });
+    print("\n");
+    exit(0);
+}
+
 #[no_mangle]
-pub extern "C" fn _start(_argc: u64, _argv: *const *const u8) -> ! {
+pub extern "C" fn _start(argc: u64, argv: *const *const u8) -> ! {
+    let mut mode = [0u8; 8];
+    if unsafe { arg(argc, argv, 1, &mut mode) } == Some(4) && &mode[..4] == b"args" {
+        argument_validation();
+    }
     print("sec ");
 
     // count = 2^63: раньше count*2 переполнялся и ядро читало произвольную
