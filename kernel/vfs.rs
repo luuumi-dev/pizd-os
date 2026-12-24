@@ -17,9 +17,9 @@ use crate::fs::ramfs::FileKind;
 use crate::perm::{self, Access};
 use crate::kernel::sync::IrqSpinLock;
 
-pub const MAX_FD: usize = 16;
-pub const MAX_TASKS: usize = 8;
-const MAX_OFD: usize = 32;
+pub const MAX_FD: usize = 32;
+pub use crate::kernel::sched::MAX_TASKS;
+const MAX_OFD: usize = 64;
 
 pub use crate::abi::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 pub use crate::abi::{SEEK_CUR, SEEK_END, SEEK_SET};

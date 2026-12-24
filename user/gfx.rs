@@ -139,10 +139,59 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let pair = ((c as u64) << 32) | c as u64;
+        let mut count = (x1 - x0) as usize;
+        let first_odd = (x0 & 1) != 0;
         for y in y0..y1 {
-            let row = unsafe { self.fb.add((y * self.pitch_px) as usize) };
-            for x in x0..x1 {
-                unsafe { row.add(x as usize).write_volatile(c) };
+            let mut off = (y * self.pitch_px + x0) as usize;
+            if first_odd && count > 0 {
+                unsafe { self.fb.add(off).write_volatile(c) };
+                off += 1;
+                count -= 1;
+            }
+            let mut left = count;
+            while left >= 2 {
+                unsafe { (self.fb.add(off) as *mut u64).write_volatile(pair) };
+                off += 2;
+                left -= 2;
+            }
+            if left == 1 {
+                unsafe { self.fb.add(off).write_volatile(c) };
+            }
+            count = (x1 - x0) as usize;
+        }
+    }
+
+    /// Копирует прямоугольник из другого буфера пикселей (кэш фона).
+    pub fn blit(&self, src: *const u32, src_pitch: i32, r: Rect) {
+        let x0 = r.x.max(0).max(self.clip.x);
+        let y0 = r.y.max(0).max(self.clip.y);
+        let x1 = (r.x + r.w).min(self.w).min(self.clip.x + self.clip.w);
+        let y1 = (r.y + r.h).min(self.h).min(self.clip.y + self.clip.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let odd = (x0 & 1) != 0;
+        for y in y0..y1 {
+            let srow = unsafe { src.add(((y - r.y) * src_pitch + (x0 - r.x)) as usize) };
+            let drow = unsafe { self.fb.add((y * self.pitch_px + x0) as usize) };
+            let count = (x1 - x0) as usize;
+            if !odd {
+                let mut k = 0usize;
+                while k + 2 <= count {
+                    let pair = unsafe { (srow.add(k) as *const u64).read_volatile() };
+                    unsafe { (drow.add(k) as *mut u64).write_volatile(pair) };
+                    k += 2;
+                }
+                if k < count {
+                    unsafe { drow.add(k).write_volatile(srow.add(k).read_volatile()) };
+                }
+            } else {
+                let mut k = 0usize;
+                while k < count {
+                    unsafe { drow.add(k).write_volatile(srow.add(k).read_volatile()) };
+                    k += 1;
+                }
             }
         }
     }
@@ -490,32 +539,51 @@ impl<'a> Font<'a> {
     }
 
     /// Рисует текст; `y` — верх ячейки. Возвращает ширину строки.
+    /// Клип считается один раз на глиф, пиксели пишутся напрямую в буфер.
     pub fn draw(&self, cv: &Canvas, x: i32, y: i32, text: &str, color: u32) -> i32 {
+        let cx0 = cv.clip.x.max(0);
+        let cy0 = cv.clip.y.max(0);
+        let cx1 = (cv.clip.x + cv.clip.w).min(cv.w);
+        let cy1 = (cv.clip.y + cv.clip.h).min(cv.h);
         let mut pen = x;
+        if cx0 >= cx1 || cy0 >= cy1 || x >= cx1 {
+            return 0;
+        }
+        let data = self.data;
+        let stride = self.stride;
+        let max_w = self.max_w;
+        let cell_h = self.cell_h;
+        let pitch = cv.pitch_px;
+        let fb = cv.fb;
         for ch in text.chars() {
             let Some(g) = self.glyph(ch as u32) else {
-                pen += self.max_w / 2;
+                pen = pen.saturating_add(max_w / 2);
                 continue;
             };
-            if pen >= cv.w {
-                break;
-            }
-            if pen + self.max_w > 0 && y + self.cell_h > 0 && y < cv.h {
-                for row in 0..self.cell_h {
+            let gx1 = pen.saturating_add(max_w);
+            if gx1 > 0 && pen < cx1 && y + cell_h > cy0 && y < cy1 {
+                let c0 = (cx0 - pen).max(0).min(max_w) as usize;
+                let c1 = (cx1 - pen).min(max_w).max(0) as usize;
+                let r0 = (cy0 - y).max(0).min(cell_h);
+                let r1 = (cy1 - y).min(cell_h).max(0);
+                let xstart = pen + c0 as i32;
+                for row in r0..r1 {
                     let py = y + row;
-                    if py < 0 || py >= cv.h {
-                        continue;
-                    }
-                    let base = g.offset + row as usize * self.stride;
-                    for col in 0..self.max_w {
-                        let px = pen + col;
-                        if px < 0 || px >= cv.w {
-                            continue;
-                        }
-                        let a = self.data[base + col as usize] as u32;
+                    let base = g.offset + row as usize * stride;
+                    let mut off = (py * pitch + xstart) as usize;
+                    for col in c0..c1 {
+                        let a = unsafe { *data.get_unchecked(base + col) } as u32;
                         if a != 0 {
-                            cv.blend(px, py, color, a);
+                            unsafe {
+                                let cell = fb.add(off);
+                                if a >= 255 {
+                                    cell.write(color);
+                                } else {
+                                    cell.write(mix(cell.read(), color, a));
+                                }
+                            }
                         }
+                        off += 1;
                     }
                 }
             }

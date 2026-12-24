@@ -379,6 +379,7 @@ pub fn seed() {
     write_file("ufork.elf", include_bytes!("../build/ufork.elf"), FileKind::Binary);
     write_file("usig.elf", include_bytes!("../build/usig.elf"), FileKind::Binary);
     write_file("uhttp.elf", include_bytes!("../build/uhttp.elf"), FileKind::Binary);
+    write_file("ubrowse.elf", include_bytes!("../build/ubrowse.elf"), FileKind::Binary);
     write_file("utui.elf", include_bytes!("../build/utui.elf"), FileKind::Binary);
     write_file("ufd.elf", include_bytes!("../build/ufd.elf"), FileKind::Binary);
     write_file("uforkctx.elf", include_bytes!("../build/uforkctx.elf"), FileKind::Binary);

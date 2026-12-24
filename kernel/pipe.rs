@@ -6,7 +6,7 @@
 
 use crate::kernel::sync::IrqSpinLock;
 
-pub const MAX_PIPES: usize = 8;
+pub const MAX_PIPES: usize = 16;
 pub const CAP: usize = 4096;
 
 #[derive(Copy, Clone)]

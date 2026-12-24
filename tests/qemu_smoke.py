@@ -762,6 +762,21 @@ def network_test():
     vm = VM('network', extra=net)
     try:
         vm.boot()
+        # Браузер рабочего стола: окно запускает ubrowse.elf и рисует ответ.
+        vm.send('\x02')
+        time.sleep(0.6)
+        vm.send('\n')
+        time.sleep(5.5)
+        vm.send('\x04')
+        out = vm.until(b'[desktop-dump]')
+        assert b'win=browser' in out, out
+        m = re.search(rb'browser=url:example\.com loading=(\d+) alive=(\d+) text=(\d+)', out)
+        assert m and m.group(1) == b'0' and int(m.group(3)) > 100, out
+        vm.send('\x17')
+        time.sleep(0.5)
+        vm.send('\x04')
+        out = vm.until(b'[desktop-dump]')
+        assert b'win=browser' not in out, out
         vm.to_kernel()
         out = vm.command('netinfo')
         assert b'virtio-net ready' in out and b'mac=' in out, out
@@ -1018,11 +1033,41 @@ def desktop_test():
             out = vm.until(b'[desktop-dump]')
             assert b':min=1' in out, out
 
+            # IDE: редактор с подсветкой, Ctrl+S в /mnt, консоль и проводник.
+            vm.send('\x05')
+            time.sleep(0.8)
+            vm.send('let x = 1;\n')
+            time.sleep(0.8)
+            vm.send('\x13')
+            time.sleep(0.5)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'win=ide' in out, out
+            assert b'ide=focus=1 dirty=0 doclen=11' in out, out
+            vm.send('\t')
+            time.sleep(0.3)
+            vm.send('help\n')
+            time.sleep(1.0)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'ide=focus=2' in out, out
+            console = re.search(rb'console=(\d+)', out)
+            assert console and int(console.group(1)) > 0, out
+            assert f'sess={int(console.group(1))}:alive=1:text='.encode() in out, out
+            assert b'paths: / is the root' in out, out
+            vm.send('\x17')
+            time.sleep(0.6)
+            vm.send('\x04')
+            out = vm.until(b'[desktop-dump]')
+            assert b'win=ide' not in out, out
+
             # Выход в диагностическую оболочку и проверка сохранённого файла.
             vm.send('\x11')
             vm.until(KERNEL_PROMPT)
             out = vm.command('cat /mnt/note.txt')
             assert b'edited in desktop' in out, out
+            out = vm.command('cat /mnt/untitled.rs')
+            assert b'let x = 1;' in out, out
         finally:
             vm.close()
 

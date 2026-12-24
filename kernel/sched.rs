@@ -4,7 +4,7 @@ use crate::kernel::sync::{without_interrupts, IrqSpinLock};
 use crate::kernel::kstack;
 use crate::mm::{kmalloc::{kfree, kmalloc}, vmm};
 
-const MAX_TASKS: usize = 8;
+pub const MAX_TASKS: usize = 12;
 /// Метка в начале стека задачи: переполнение вниз её затирает.
 const STACK_MAGIC: u64 = 0x5354_4143_4B5F_4F4B; // "STACK_OK"
 

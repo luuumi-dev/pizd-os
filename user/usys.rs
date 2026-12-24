@@ -392,35 +392,85 @@ pub fn print_errno(context: &str, code: i64) {
 }
 
 // Программы линкуются без libc, поэтому нужные компилятору символы определяем сами.
+// Крупные копии идут 8-байтовыми словами: построчный байтовый цикл на кадр
+// рабочего стола стоил миллионы итераций.
 #[no_mangle]
 pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
-    let mut i = 0;
-    while i < n {
-        *dst.add(i) = c as u8;
-        i += 1;
+    let b = c as u8;
+    let word = (b as u64) * 0x0101_0101_0101_0101u64;
+    let mut p = dst;
+    let mut left = n;
+    while left > 0 && (p as usize) & 7 != 0 {
+        p.write_volatile(b);
+        p = p.add(1);
+        left -= 1;
+    }
+    while left >= 8 {
+        (p as *mut u64).write_volatile(word);
+        p = p.add(8);
+        left -= 8;
+    }
+    while left > 0 {
+        p.write_volatile(b);
+        p = p.add(1);
+        left -= 1;
     }
     dst
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    let mut i = 0;
-    while i < n {
-        *dst.add(i) = *src.add(i);
-        i += 1;
+    let mut d = dst;
+    let mut s = src;
+    let mut left = n;
+    if ((d as usize) ^ (s as usize)) & 7 == 0 {
+        while left > 0 && (d as usize) & 7 != 0 {
+            d.write_volatile(s.read_volatile());
+            d = d.add(1);
+            s = s.add(1);
+            left -= 1;
+        }
+        while left >= 8 {
+            (d as *mut u64).write_volatile((s as *const u64).read_volatile());
+            d = d.add(8);
+            s = s.add(8);
+            left -= 8;
+        }
+    }
+    while left > 0 {
+        d.write_volatile(s.read_volatile());
+        d = d.add(1);
+        s = s.add(1);
+        left -= 1;
     }
     dst
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    if (dst as usize) < (src as usize) {
+    if (dst as usize) <= (src as usize) {
         return memcpy(dst, src, n);
     }
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
-        *dst.add(i) = *src.add(i);
+    let mut d = dst.add(n);
+    let mut s = src.add(n);
+    let mut left = n;
+    while left > 0 && (d as usize) & 7 != 0 {
+        d = d.sub(1);
+        s = s.sub(1);
+        d.write_volatile(s.read_volatile());
+        left -= 1;
+    }
+    while left >= 8 {
+        d = d.sub(8);
+        s = s.sub(8);
+        (d as *mut u64).write_volatile((s as *const u64).read_volatile());
+        left -= 8;
+    }
+    while left > 0 {
+        d = d.sub(1);
+        s = s.sub(1);
+        d.write_volatile(s.read_volatile());
+        left -= 1;
     }
     dst
 }
@@ -429,8 +479,8 @@ pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut
 pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     let mut i = 0;
     while i < n {
-        let x = *a.add(i);
-        let y = *b.add(i);
+        let x = a.add(i).read_volatile();
+        let y = b.add(i).read_volatile();
         if x != y {
             return x as i32 - y as i32;
         }
@@ -453,7 +503,7 @@ pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
     n
 }
 
-/// Nonblocking pointer input: 1 event, 0 empty, or negative errno.
+// Nonblocking pointer input: 1 event, 0 empty, or negative errno.
 pub fn mouse_read(event: &mut MouseEvent) -> i64 {
     syscall3(SYS_MOUSE, event as *mut MouseEvent as u64, core::mem::size_of::<MouseEvent>() as u64, 0)
 }
